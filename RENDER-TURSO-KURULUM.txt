@@ -1,0 +1,42 @@
+ROTAMAIL — RENDER + TURSO UCRETSIZ 7/24 KURULUM REHBERI
+=======================================================
+
+Bu klasor GitHub + Render + Turso yuklemesine hazir, temiz (sifre/DB icermeyen) surumdur.
+
+ADIM 1: TURSO BULUT VERITABANI (Ucretsiz - Kart Gerektirmez)
+------------------------------------------------------------
+1. https://turso.tech adresine git ve GitHub ile ucretsiz giris yap.
+2. "Create Database" -> Adina "rotamail" yaz -> Olustur.
+3. Olusan veritabanina tikla:
+   - Database URL'i kopyala (libsql://... ile baslar)  --> TURSO_DATABASE_URL
+   - "Create Token" de, olusan uzun anahtari kopyala    --> TURSO_AUTH_TOKEN
+
+ADIM 2: GITHUB'A YUKLE (Private Repo Onerilir)
+----------------------------------------------
+1. https://github.com/new adresinde "rotamail" adinda Private (Gizli) bir repo ac.
+2. Bu klasorun icinde terminal acip su komutlari calistir (veya dosyalari surukle-birak):
+   git init
+   git add .
+   git commit -m "RotaMail ilk kurulum"
+   git branch -M main
+   git remote add origin https://github.com/KULLANICI_ADIN/rotamail.git
+   git push -u origin main
+
+ADIM 3: RENDER'DA YAYINLA (render.yaml Otomatik Tanimli)
+--------------------------------------------------------
+1. https://dashboard.render.com adresine gir.
+2. Sag ustten "New +" -> "Blueprint" sec -> GitHub'daki "rotamail" reponu bagla.
+3. Render, render.yaml dosyasini gorup JWT ve AES guvenlik anahtarlarini OTOMATIK uretir.
+4. Senden sadece 2 bos alan isteyecek:
+   - TURSO_DATABASE_URL  (Adim 1'de kopyaladigin libsql://... adresi)
+   - TURSO_AUTH_TOKEN    (Adim 1'de kopyaladigin token)
+5. "Apply" butonuna bas. 3-4 dakika icinde https://rotamail-xxxx.onrender.com hazir olur!
+
+ADIM 4: ILK GIRIS, PING AYARI VE MOBIL PWA
+------------------------------------------
+1. Render adresini ac -> Ilk Yonetici Hesabini (JWT korumali) olustur.
+2. Ayarlar -> "Sunucu & Ping" sekmesine gir -> Ping suresini (orn. 10 dk) istedigin gibi ayarla.
+3. (Yedek uyandirma icin) GitHub reponda Settings -> Secrets -> Actions altina
+   ROTAMAIL_URL = https://rotamail-xxxx.onrender.com eklersen GitHub Actions da her 10 dk
+   yedek ping atar.
+4. Telefondan acip "Ana Ekrana Ekle / Uygulamayi Kur" diyerek PWA olarak kur!

@@ -1,0 +1,1270 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import cookieParser from 'cookie-parser';
+import {
+  DATA_DIR,
+  DB_DRIVER,
+  IS_TURSO,
+  dbAll,
+  dbGet,
+  dbRun,
+  getPublicSettings,
+  initDatabase,
+  logSecurityEvent,
+  saveSettings,
+} from './db.mjs';
+import {
+  activeDiscoveryState,
+  isValidBusinessEmail,
+  runLeadDiscovery,
+  verifyEmailMx,
+} from './leadFinder.mjs';
+import {
+  SMTP_PRESETS,
+  dispatchEmailToLead,
+  sendTestEmail,
+  verifySmtpConnection,
+} from './mailer.mjs';
+import { runSchedulerTick, schedulerState, startScheduler } from './scheduler.mjs';
+import {
+  executeKeepAlivePing,
+  getKeepAliveOverview,
+  keepAliveRuntime,
+  reloadKeepAliveTimer,
+} from './keepAlive.mjs';
+import {
+  checkLoginLockout,
+  clearAuthCookies,
+  clearFailedLogins,
+  createRateLimiter,
+  hashPassword,
+  hashToken,
+  recordFailedLogin,
+  safeEqualStrings,
+  setAuthCookies,
+  signAccessToken,
+  signRefreshToken,
+  validateStrongPassword,
+  verifyAccessToken,
+  verifyPassword,
+  verifyRefreshToken,
+} from './security.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const CLIENT_DIST = path.resolve(__dirname, '../client/dist');
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3847;
+const HOST = process.env.HOST || '0.0.0.0';
+
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+
+// 1. Security Headers (Helmet + CSP)
+app.use(
+  helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", 'data:', 'blob:'],
+        fontSrc: ["'self'", 'data:'],
+        connectSrc: ["'self'"],
+        manifestSrc: ["'self'"],
+        workerSrc: ["'self'"],
+        objectSrc: ["'none'"],
+        frameAncestors: ["'none'"],
+        baseUri: ["'self'"],
+      },
+    },
+    crossOriginEmbedderPolicy: false,
+    referrerPolicy: { policy: 'no-referrer' },
+  })
+);
+
+// 2. Strict CORS
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+if (process.env.RENDER_EXTERNAL_URL) {
+  allowedOrigins.push(process.env.RENDER_EXTERNAL_URL.replace(/\/+$/, ''));
+}
+
+app.use(
+  cors({
+    origin(origin, cb) {
+      if (!origin) return cb(null, true);
+      if (allowedOrigins.includes(origin)) return cb(null, true);
+      if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+        return cb(null, true);
+      }
+      return cb(new Error('CORS engellendi.'));
+    },
+    credentials: true,
+  })
+);
+
+app.use(cookieParser());
+app.use(express.json({ limit: '2mb' }));
+
+// 3. Rate Limiters
+const apiLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 240,
+  message: 'Çok fazla API isteği gönderildi. Bir dakika bekleyin.',
+});
+
+const authLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: 'Çok fazla oturum isteği. Lütfen daha sonra tekrar deneyin.',
+});
+
+const discoveryLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  max: 8,
+  message: 'Kısa sürede çok fazla piyasa taraması başlatıldı. Birkaç dakika bekleyin.',
+});
+
+app.use('/api', apiLimiter);
+
+// 4. CSRF Header Guard for state-changing API requests
+app.use('/api', (req, res, next) => {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+  if (req.path === '/cron/tick') return next();
+  if (req.headers['x-requested-with'] !== 'RotaMail') {
+    return res.status(403).json({ error: 'Güvenlik doğrulaması başarısız (CSRF koruması).' });
+  }
+  next();
+});
+
+// --- Helper: Issue Access + Refresh JWT pair ---
+async function issueSessionTokens(user, req, res) {
+  const jti = crypto.randomUUID();
+  const accessToken = signAccessToken(user, DATA_DIR);
+  const refreshToken = signRefreshToken(user, jti, DATA_DIR);
+  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+  await dbRun(
+    `INSERT INTO refresh_tokens (jti, user_id, token_hash, user_agent, ip, expires_at, revoked, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
+    jti,
+    user.id,
+    hashToken(refreshToken),
+    String(req.headers['user-agent'] || '').slice(0, 220),
+    String(req.ip || ''),
+    expiresAt,
+    new Date().toISOString()
+  );
+
+  await dbRun(`DELETE FROM refresh_tokens WHERE datetime(expires_at) < datetime('now')`);
+
+  setAuthCookies(res, req, accessToken, refreshToken);
+  return { accessToken, refreshToken };
+}
+
+async function getAuthenticatedUserFromRequest(req) {
+  const bearer = req.headers.authorization?.startsWith('Bearer ')
+    ? req.headers.authorization.slice(7).trim()
+    : '';
+  const token = bearer || req.cookies?.rotamail_access || '';
+  if (!token) return null;
+
+  try {
+    const payload = verifyAccessToken(token, DATA_DIR);
+    const user = await dbGet(
+      'SELECT id, name, email, role, token_version, last_login_at FROM users WHERE id = ?',
+      Number(payload.sub)
+    );
+    if (!user) return null;
+    if (user.token_version !== payload.ver) return null;
+    return user;
+  } catch {
+    return null;
+  }
+}
+
+async function tryRotateRefreshToken(req, res) {
+  const refreshToken = req.cookies?.rotamail_refresh || '';
+  if (!refreshToken) return null;
+
+  try {
+    const payload = verifyRefreshToken(refreshToken, DATA_DIR);
+    const stored = await dbGet(
+      'SELECT * FROM refresh_tokens WHERE jti = ?',
+      String(payload.jti)
+    );
+
+    if (!stored) return null;
+
+    if (stored.revoked === 1) {
+      await dbRun('UPDATE users SET token_version = token_version + 1 WHERE id = ?', stored.user_id);
+      await dbRun('UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?', stored.user_id);
+      await logSecurityEvent({
+        event: 'token_reuse_detected',
+        ip: req.ip,
+        userAgent: req.headers['user-agent'],
+        detail: `İptal edilmiş refresh token tekrar kullanıldı (user #${stored.user_id}); tüm oturumlar kapatıldı.`,
+      });
+      clearAuthCookies(res, req);
+      return null;
+    }
+
+    if (
+      stored.token_hash !== hashToken(refreshToken) ||
+      new Date(stored.expires_at).getTime() <= Date.now()
+    ) {
+      return null;
+    }
+
+    const user = await dbGet(
+      'SELECT id, name, email, role, token_version, last_login_at FROM users WHERE id = ?',
+      stored.user_id
+    );
+    if (!user || user.token_version !== payload.ver) return null;
+
+    await dbRun('UPDATE refresh_tokens SET revoked = 1 WHERE jti = ?', stored.jti);
+    await issueSessionTokens(user, req, res);
+    return user;
+  } catch {
+    return null;
+  }
+}
+
+async function requireAuth(req, res, next) {
+  let user = await getAuthenticatedUserFromRequest(req);
+  if (!user) {
+    user = await tryRotateRefreshToken(req, res);
+  }
+  if (!user) {
+    return res.status(401).json({ error: 'Oturum gerekli veya süresi dolmuş. Lütfen giriş yapın.' });
+  }
+  req.user = user;
+  next();
+}
+
+// --- Public Health & Lightweight Keep-Alive Ping Endpoints ---
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, status: 'up', db: DB_DRIVER, time: new Date().toISOString() });
+});
+
+app.get('/api/ping', async (req, res) => {
+  const src = String(req.query.source || '').trim();
+  if (src === 'external') {
+    await dbRun(
+      `INSERT INTO ping_logs (target_url, status_code, ok, latency_ms, source, error_message, pinged_at)
+       VALUES (?, 200, 1, 0, 'external_cron', '', ?)`,
+      `${req.protocol}://${req.get('host')}/api/ping`,
+      new Date().toISOString()
+    ).catch(() => {});
+  }
+  res.json({ pong: true, time: new Date().toISOString() });
+});
+
+// --- External Cron Tick Endpoint (locked behind CRON_SECRET) ---
+app.all('/api/cron/tick', async (req, res) => {
+  const expected = process.env.CRON_SECRET || '';
+  if (!expected) {
+    return res
+      .status(403)
+      .json({ error: 'Harici cron ucu devre dışı (CRON_SECRET ortam değişkeni tanımlı değil).' });
+  }
+  const provided = String(req.headers['x-cron-secret'] || req.query.key || '');
+  if (!safeEqualStrings(provided, expected)) {
+    return res.status(401).json({ error: 'Geçersiz cron anahtarı.' });
+  }
+  await dbRun(
+    `INSERT INTO ping_logs (target_url, status_code, ok, latency_ms, source, error_message, pinged_at)
+     VALUES (?, 200, 1, 0, 'external_cron', '', ?)`,
+    `${req.protocol}://${req.get('host')}/api/cron/tick`,
+    new Date().toISOString()
+  ).catch(() => {});
+  const result = await runSchedulerTick();
+  res.json({ ok: true, action: result.action, time: new Date().toISOString() });
+});
+
+// --- JWT Authentication Routes ---
+app.get('/api/auth/status', async (req, res) => {
+  const countRow = await dbGet('SELECT COUNT(*) AS count FROM users');
+  if (Number(countRow?.count || 0) === 0) {
+    return res.json({ initialized: false, authenticated: false, user: null });
+  }
+
+  let user = await getAuthenticatedUserFromRequest(req);
+  if (!user) {
+    user = await tryRotateRefreshToken(req, res);
+  }
+
+  if (!user) {
+    return res.json({ initialized: true, authenticated: false, user: null });
+  }
+
+  res.json({
+    initialized: true,
+    authenticated: true,
+    user: { id: user.id, name: user.name, email: user.email, role: user.role },
+  });
+});
+
+app.post('/api/auth/setup', authLimiter, async (req, res) => {
+  const countRow = await dbGet('SELECT COUNT(*) AS count FROM users');
+  if (Number(countRow?.count || 0) > 0) {
+    return res.status(403).json({
+      error: 'Yönetici hesabı zaten oluşturulmuş. Yeni kayıt kapalıdır.',
+    });
+  }
+
+  const name = String(req.body?.name || '').trim();
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+
+  if (name.length < 2) {
+    return res.status(400).json({ error: 'Ad Soyad en az 2 karakter olmalıdır.' });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ error: 'Geçerli bir e-posta adresi girin.' });
+  }
+  const pwErr = validateStrongPassword(password);
+  if (pwErr) return res.status(400).json({ error: pwErr });
+
+  const now = new Date().toISOString();
+  const passwordHash = hashPassword(password);
+  const result = await dbRun(
+    `INSERT INTO users (name, email, password_hash, role, token_version, created_at, last_login_at)
+     VALUES (?, ?, ?, 'owner', 1, ?, ?)`,
+    name,
+    email,
+    passwordHash,
+    now,
+    now
+  );
+
+  const user = await dbGet(
+    'SELECT id, name, email, role, token_version FROM users WHERE id = ?',
+    Number(result.lastInsertRowid)
+  );
+
+  await issueSessionTokens(user, req, res);
+  await logSecurityEvent({
+    event: 'owner_created',
+    email,
+    ip: req.ip,
+    userAgent: req.headers['user-agent'],
+    detail: 'İlk yönetici hesabı oluşturuldu ve JWT oturumu başlatıldı.',
+  });
+
+  res.status(201).json({
+    ok: true,
+    user: { id: user.id, name: user.name, email: user.email, role: user.role },
+  });
+});
+
+app.post('/api/auth/login', authLimiter, async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+
+  const lockoutMsg = checkLoginLockout(req.ip, email);
+  if (lockoutMsg) {
+    await logSecurityEvent({
+      event: 'login_blocked',
+      email,
+      ip: req.ip,
+      userAgent: req.headers['user-agent'],
+      detail: 'Brute-force kilitlenmesi aktif.',
+    });
+    return res.status(429).json({ error: lockoutMsg });
+  }
+
+  const user = await dbGet('SELECT * FROM users WHERE email = ?', email);
+  const valid = user ? verifyPassword(password, user.password_hash) : false;
+
+  if (!user || !valid) {
+    recordFailedLogin(req.ip, email);
+    await logSecurityEvent({
+      event: 'login_failed',
+      email,
+      ip: req.ip,
+      userAgent: req.headers['user-agent'],
+      detail: 'Hatalı e-posta veya şifre.',
+    });
+    return res.status(401).json({ error: 'E-posta veya şifre hatalı.' });
+  }
+
+  clearFailedLogins(req.ip, email);
+  await dbRun('UPDATE users SET last_login_at = ? WHERE id = ?', new Date().toISOString(), user.id);
+
+  await issueSessionTokens(user, req, res);
+  await logSecurityEvent({
+    event: 'login_success',
+    email: user.email,
+    ip: req.ip,
+    userAgent: req.headers['user-agent'],
+    detail: 'JWT oturumu başarıyla açıldı.',
+  });
+
+  res.json({
+    ok: true,
+    user: { id: user.id, name: user.name, email: user.email, role: user.role },
+  });
+});
+
+app.post('/api/auth/refresh', authLimiter, async (req, res) => {
+  const user = await tryRotateRefreshToken(req, res);
+  if (!user) {
+    return res.status(401).json({ error: 'Oturum yenilenemedi. Lütfen tekrar giriş yapın.' });
+  }
+  res.json({
+    ok: true,
+    user: { id: user.id, name: user.name, email: user.email, role: user.role },
+  });
+});
+
+app.post('/api/auth/logout', async (req, res) => {
+  const refreshToken = req.cookies?.rotamail_refresh || '';
+  if (refreshToken) {
+    try {
+      const payload = verifyRefreshToken(refreshToken, DATA_DIR);
+      await dbRun('UPDATE refresh_tokens SET revoked = 1 WHERE jti = ?', String(payload.jti));
+    } catch {
+      // ignore
+    }
+  }
+  clearAuthCookies(res, req);
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/change-password', requireAuth, async (req, res) => {
+  const currentPassword = String(req.body?.currentPassword || '');
+  const newPassword = String(req.body?.newPassword || '');
+
+  const user = await dbGet('SELECT * FROM users WHERE id = ?', req.user.id);
+  if (!user || !verifyPassword(currentPassword, user.password_hash)) {
+    return res.status(400).json({ error: 'Mevcut şifre hatalı.' });
+  }
+
+  const pwErr = validateStrongPassword(newPassword);
+  if (pwErr) return res.status(400).json({ error: pwErr });
+
+  const newHash = hashPassword(newPassword);
+  const nextVer = (user.token_version || 1) + 1;
+
+  await dbRun(
+    'UPDATE users SET password_hash = ?, token_version = ? WHERE id = ?',
+    newHash,
+    nextVer,
+    user.id
+  );
+  await dbRun('UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?', user.id);
+
+  const updated = await dbGet(
+    'SELECT id, name, email, role, token_version FROM users WHERE id = ?',
+    user.id
+  );
+  await issueSessionTokens(updated, req, res);
+
+  await logSecurityEvent({
+    event: 'password_changed',
+    email: user.email,
+    ip: req.ip,
+    userAgent: req.headers['user-agent'],
+    detail: 'Şifre değiştirildi; eski JWT oturumları iptal edildi.',
+  });
+
+  res.json({ ok: true, message: 'Şifren güncellendi ve diğer cihazlardaki oturumlar kapatıldı.' });
+});
+
+app.post('/api/auth/revoke-all', requireAuth, async (req, res) => {
+  await dbRun('UPDATE users SET token_version = token_version + 1 WHERE id = ?', req.user.id);
+  await dbRun('UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?', req.user.id);
+  clearAuthCookies(res, req);
+
+  await logSecurityEvent({
+    event: 'sessions_revoked',
+    email: req.user.email,
+    ip: req.ip,
+    userAgent: req.headers['user-agent'],
+    detail: 'Tüm aktif JWT oturumları kullanıcı tarafından sonlandırıldı.',
+  });
+
+  res.json({ ok: true });
+});
+
+// =========================================================================
+// PROTECTED API ROUTES (All require valid JWT Access/Refresh Session)
+// =========================================================================
+app.use('/api', requireAuth);
+
+// Keep-Alive & Render/Turso Server Controls
+app.get('/api/keepalive/status', async (_req, res) => {
+  const data = await getKeepAliveOverview();
+  res.json(data);
+});
+
+app.put('/api/keepalive/config', async (req, res) => {
+  const b = req.body || {};
+  const interval = Math.max(1, Math.min(60, Number(b.keepalive_interval_minutes) || 10));
+  await saveSettings({
+    keepalive_enabled: Boolean(b.keepalive_enabled),
+    keepalive_url: String(b.keepalive_url || '').trim(),
+    keepalive_interval_minutes: interval,
+    keepalive_run_scheduler: b.keepalive_run_scheduler !== false,
+  });
+  await reloadKeepAliveTimer();
+  const data = await getKeepAliveOverview();
+  res.json(data);
+});
+
+app.post('/api/keepalive/ping-now', async (_req, res) => {
+  const result = await executeKeepAlivePing('manual');
+  const overview = await getKeepAliveOverview();
+  res.json({ result, overview });
+});
+
+// Security Audit Logs
+app.get('/api/security/logs', async (_req, res) => {
+  const rows = await dbAll('SELECT * FROM security_logs ORDER BY id DESC LIMIT 40');
+  res.json(rows);
+});
+
+// Full JSON Backup Export
+app.get('/api/backup/export', async (_req, res) => {
+  const payload = {
+    exported_at: new Date().toISOString(),
+    app: 'RotaMail',
+    db_driver: DB_DRIVER,
+    campaigns: await dbAll('SELECT * FROM campaigns ORDER BY id ASC'),
+    leads: await dbAll('SELECT * FROM leads ORDER BY id ASC'),
+    scheduled_slots: await dbAll('SELECT * FROM scheduled_slots ORDER BY id ASC'),
+    dispatch_logs: await dbAll('SELECT * FROM dispatch_logs ORDER BY id DESC LIMIT 2000'),
+    suppression_list: await dbAll('SELECT * FROM suppression_list ORDER BY created_at DESC'),
+  };
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="rotamail-yedek.json"');
+  res.send(JSON.stringify(payload, null, 2));
+});
+
+// Dashboard & Reports
+app.get('/api/dashboard', async (_req, res) => {
+  const settings = await getPublicSettings();
+
+  const monthSent = Number(
+    (
+      await dbGet(
+        `SELECT COUNT(*) AS count FROM dispatch_logs
+         WHERE strftime('%Y-%m', sent_at, 'localtime') = strftime('%Y-%m', 'now', 'localtime')
+           AND status IN ('sent', 'simulated')`
+      )
+    )?.count || 0
+  );
+
+  const prevMonthSent = Number(
+    (
+      await dbGet(
+        `SELECT COUNT(*) AS count FROM dispatch_logs
+         WHERE strftime('%Y-%m', sent_at, 'localtime') = strftime('%Y-%m', 'now', 'localtime', '-1 month')
+           AND status IN ('sent', 'simulated')`
+      )
+    )?.count || 0
+  );
+
+  const todaySent = Number(
+    (
+      await dbGet(
+        `SELECT COUNT(*) AS count FROM dispatch_logs
+         WHERE date(sent_at, 'localtime') = date('now', 'localtime')
+           AND status IN ('sent', 'simulated')`
+      )
+    )?.count || 0
+  );
+
+  const totalSent = Number(
+    (
+      await dbGet(
+        `SELECT COUNT(*) AS count FROM dispatch_logs WHERE status IN ('sent', 'simulated')`
+      )
+    )?.count || 0
+  );
+
+  const totalFailed = Number(
+    (await dbGet(`SELECT COUNT(*) AS count FROM dispatch_logs WHERE status = 'failed'`))?.count || 0
+  );
+
+  const totalLeads = Number((await dbGet(`SELECT COUNT(*) AS count FROM leads`))?.count || 0);
+  const pendingLeads = Number(
+    (await dbGet(`SELECT COUNT(*) AS count FROM leads WHERE status IN ('pending', 'scheduled')`))
+      ?.count || 0
+  );
+  const activeCampaigns = Number(
+    (await dbGet(`SELECT COUNT(*) AS count FROM campaigns WHERE status = 'active'`))?.count || 0
+  );
+  const totalCampaigns = Number(
+    (await dbGet(`SELECT COUNT(*) AS count FROM campaigns`))?.count || 0
+  );
+
+  const rawDaily = await dbAll(
+    `SELECT date(sent_at, 'localtime') AS day,
+            SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS live_sent,
+            SUM(CASE WHEN status = 'simulated' THEN 1 ELSE 0 END) AS simulated_sent,
+            SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
+     FROM dispatch_logs
+     WHERE date(sent_at, 'localtime') >= date('now', 'localtime', '-13 days')
+     GROUP BY day
+     ORDER BY day ASC`
+  );
+
+  const dailyMap = new Map(rawDaily.map((r) => [r.day, r]));
+  const dailySeries = [];
+  for (let i = 13; i >= 0; i--) {
+    const d = new Date();
+    d.setDate(d.getDate() - i);
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const key = `${yyyy}-${mm}-${dd}`;
+    const entry = dailyMap.get(key);
+    dailySeries.push({
+      date: key,
+      label: d.toLocaleDateString('tr-TR', { day: '2-digit', month: 'short' }),
+      sent: Number(entry?.live_sent || 0) + Number(entry?.simulated_sent || 0),
+      live: Number(entry?.live_sent || 0),
+      simulated: Number(entry?.simulated_sent || 0),
+      failed: Number(entry?.failed || 0),
+    });
+  }
+
+  const monthlySeries = (
+    await dbAll(
+      `SELECT strftime('%Y-%m', sent_at, 'localtime') AS month,
+              SUM(CASE WHEN status IN ('sent', 'simulated') THEN 1 ELSE 0 END) AS sent,
+              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
+       FROM dispatch_logs
+       GROUP BY month
+       ORDER BY month DESC
+       LIMIT 6`
+    )
+  ).reverse();
+
+  const recentLogs = await dbAll(`SELECT * FROM dispatch_logs ORDER BY id DESC LIMIT 30`);
+
+  const upcomingSlots = await dbAll(
+    `SELECT s.*, c.name AS campaign_name
+     FROM scheduled_slots s
+     JOIN campaigns c ON c.id = s.campaign_id
+     WHERE s.status IN ('pending', 'running')
+     ORDER BY datetime(s.run_at) ASC
+     LIMIT 8`
+  );
+
+  const scheduledLeads = await dbAll(
+    `SELECT l.id, l.company_name, l.email, l.scheduled_for, c.name AS campaign_name
+     FROM leads l
+     JOIN campaigns c ON c.id = l.campaign_id
+     WHERE l.status IN ('pending', 'scheduled')
+       AND l.scheduled_for IS NOT NULL
+       AND l.scheduled_for != ''
+     ORDER BY datetime(l.scheduled_for) ASC
+     LIMIT 8`
+  );
+
+  const successRate =
+    totalSent + totalFailed > 0
+      ? Math.round((totalSent / (totalSent + totalFailed)) * 1000) / 10
+      : 100;
+
+  res.json({
+    metrics: {
+      monthSent,
+      prevMonthSent,
+      todaySent,
+      globalDailyLimit: Number(settings.global_daily_limit) || 50,
+      totalSent,
+      totalFailed,
+      successRate,
+      totalLeads,
+      pendingLeads,
+      activeCampaigns,
+      totalCampaigns,
+    },
+    mode: settings.dry_run ? 'dry_run' : 'live',
+    smtpConfigured: Boolean(settings.smtp_user && settings.smtp_pass_configured),
+    schedulerEnabled: Boolean(settings.scheduler_enabled),
+    schedulerState,
+    dbDriver: DB_DRIVER,
+    isTurso: IS_TURSO,
+    keepAlive: {
+      active: keepAliveRuntime.active,
+      intervalMinutes: keepAliveRuntime.intervalMinutes,
+      lastPingAt: keepAliveRuntime.lastPingAt,
+      lastOk: keepAliveRuntime.lastOk,
+    },
+    dailySeries,
+    monthlySeries,
+    recentLogs,
+    upcomingSlots,
+    scheduledLeads,
+  });
+});
+
+// Campaigns CRUD
+app.get('/api/campaigns', async (_req, res) => {
+  const rows = await dbAll(
+    `SELECT c.*,
+            (SELECT COUNT(*) FROM leads l WHERE l.campaign_id = c.id) AS total_leads,
+            (SELECT COUNT(*) FROM leads l WHERE l.campaign_id = c.id AND l.status IN ('pending', 'scheduled')) AS pending_leads,
+            (SELECT COUNT(*) FROM leads l WHERE l.campaign_id = c.id AND l.status = 'sent') AS sent_leads,
+            (SELECT COUNT(*) FROM leads l WHERE l.campaign_id = c.id AND l.status = 'failed') AS failed_leads
+     FROM campaigns c
+     ORDER BY c.id DESC`
+  );
+  res.json(rows);
+});
+
+app.post('/api/campaigns', async (req, res) => {
+  const b = req.body || {};
+  if (!b.name || !b.subject || !b.body_text) {
+    return res.status(400).json({ error: 'Kampanya adı, konu ve e-posta içeriği zorunludur.' });
+  }
+  const now = new Date().toISOString();
+  const result = await dbRun(
+    `INSERT INTO campaigns (
+      name, company_name, sector, keywords, cities, subject, body_text,
+      status, schedule_mode, interval_minutes, daily_limit,
+      send_window_start, send_window_end, start_date, end_date,
+      single_send_only, auto_discover, auto_discover_interval_hours,
+      created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    String(b.name).trim(),
+    String(b.company_name || '').trim(),
+    String(b.sector || 'Genel B2B').trim(),
+    String(b.keywords || '').trim(),
+    String(b.cities || 'İstanbul').trim(),
+    String(b.subject).trim(),
+    String(b.body_text).trim(),
+    b.status === 'active' ? 'active' : 'paused',
+    ['interval', 'dates', 'both'].includes(b.schedule_mode) ? b.schedule_mode : 'interval',
+    Math.max(1, Number(b.interval_minutes) || 15),
+    Math.max(1, Number(b.daily_limit) || 40),
+    String(b.send_window_start || '09:00'),
+    String(b.send_window_end || '18:00'),
+    b.start_date || null,
+    b.end_date || null,
+    b.single_send_only === false || b.single_send_only === 0 ? 0 : 1,
+    b.auto_discover === false || b.auto_discover === 0 ? 0 : 1,
+    Math.max(1, Number(b.auto_discover_interval_hours) || 24),
+    now,
+    now
+  );
+
+  const created = await dbGet('SELECT * FROM campaigns WHERE id = ?', Number(result.lastInsertRowid));
+  res.status(201).json(created);
+});
+
+app.put('/api/campaigns/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  const existing = await dbGet('SELECT * FROM campaigns WHERE id = ?', id);
+  if (!existing) return res.status(404).json({ error: 'Kampanya bulunamadı.' });
+
+  const b = req.body || {};
+  const now = new Date().toISOString();
+  await dbRun(
+    `UPDATE campaigns SET
+      name = ?, company_name = ?, sector = ?, keywords = ?, cities = ?,
+      subject = ?, body_text = ?, status = ?, schedule_mode = ?,
+      interval_minutes = ?, daily_limit = ?, send_window_start = ?,
+      send_window_end = ?, start_date = ?, end_date = ?,
+      single_send_only = ?, auto_discover = ?, auto_discover_interval_hours = ?,
+      updated_at = ?
+     WHERE id = ?`,
+    b.name !== undefined ? String(b.name).trim() : existing.name,
+    b.company_name !== undefined ? String(b.company_name).trim() : existing.company_name,
+    b.sector !== undefined ? String(b.sector).trim() : existing.sector,
+    b.keywords !== undefined ? String(b.keywords).trim() : existing.keywords,
+    b.cities !== undefined ? String(b.cities).trim() : existing.cities,
+    b.subject !== undefined ? String(b.subject).trim() : existing.subject,
+    b.body_text !== undefined ? String(b.body_text).trim() : existing.body_text,
+    b.status !== undefined ? b.status : existing.status,
+    b.schedule_mode !== undefined ? b.schedule_mode : existing.schedule_mode,
+    b.interval_minutes !== undefined
+      ? Math.max(1, Number(b.interval_minutes) || 15)
+      : existing.interval_minutes,
+    b.daily_limit !== undefined
+      ? Math.max(1, Number(b.daily_limit) || 40)
+      : existing.daily_limit,
+    b.send_window_start !== undefined ? b.send_window_start : existing.send_window_start,
+    b.send_window_end !== undefined ? b.send_window_end : existing.send_window_end,
+    b.start_date !== undefined ? b.start_date || null : existing.start_date,
+    b.end_date !== undefined ? b.end_date || null : existing.end_date,
+    b.single_send_only !== undefined
+      ? b.single_send_only
+        ? 1
+        : 0
+      : existing.single_send_only,
+    b.auto_discover !== undefined ? (b.auto_discover ? 1 : 0) : existing.auto_discover,
+    b.auto_discover_interval_hours !== undefined
+      ? Math.max(1, Number(b.auto_discover_interval_hours) || 24)
+      : existing.auto_discover_interval_hours,
+    now,
+    id
+  );
+
+  res.json(await dbGet('SELECT * FROM campaigns WHERE id = ?', id));
+});
+
+app.post('/api/campaigns/:id/toggle', async (req, res) => {
+  const id = Number(req.params.id);
+  const existing = await dbGet('SELECT * FROM campaigns WHERE id = ?', id);
+  if (!existing) return res.status(404).json({ error: 'Kampanya bulunamadı.' });
+  const nextStatus = existing.status === 'active' ? 'paused' : 'active';
+  await dbRun(
+    'UPDATE campaigns SET status = ?, updated_at = ? WHERE id = ?',
+    nextStatus,
+    new Date().toISOString(),
+    id
+  );
+  res.json(await dbGet('SELECT * FROM campaigns WHERE id = ?', id));
+});
+
+app.delete('/api/campaigns/:id', async (req, res) => {
+  await dbRun('DELETE FROM campaigns WHERE id = ?', Number(req.params.id));
+  res.json({ ok: true });
+});
+
+// Automated Free Lead Discovery
+app.post('/api/discovery/start', discoveryLimiter, (req, res) => {
+  const { campaignId, keywords, cities, maxLeads } = req.body || {};
+  const cid = Number(campaignId);
+  if (!cid) return res.status(400).json({ error: 'Kampanya seçimi gerekli.' });
+
+  const existing = activeDiscoveryState.get(cid);
+  if (existing && existing.status === 'running') {
+    return res.json({ alreadyRunning: true, state: existing });
+  }
+
+  runLeadDiscovery({
+    campaignId: cid,
+    keywords,
+    cities,
+    maxLeads: Math.min(100, Math.max(5, Number(maxLeads) || 30)),
+  }).catch(() => {});
+
+  setTimeout(() => {
+    res.json({
+      started: true,
+      state: activeDiscoveryState.get(cid) || { status: 'running', campaignId: cid },
+    });
+  }, 150);
+});
+
+app.get('/api/discovery/status/:campaignId', (req, res) => {
+  const cid = Number(req.params.campaignId);
+  res.json({ state: activeDiscoveryState.get(cid) || null });
+});
+
+app.get('/api/discovery/runs', async (_req, res) => {
+  const runs = await dbAll(
+    `SELECT r.*, c.name AS campaign_name
+     FROM discovery_runs r
+     LEFT JOIN campaigns c ON c.id = r.campaign_id
+     ORDER BY r.id DESC
+     LIMIT 20`
+  );
+  res.json(runs);
+});
+
+// Leads CRUD + CSV Import
+app.get('/api/leads', async (req, res) => {
+  const { campaignId, status, search } = req.query;
+  const clauses = [];
+  const params = [];
+
+  if (campaignId && campaignId !== 'all') {
+    clauses.push('l.campaign_id = ?');
+    params.push(Number(campaignId));
+  }
+  if (status && status !== 'all') {
+    clauses.push('l.status = ?');
+    params.push(String(status));
+  }
+  if (search) {
+    clauses.push('(LOWER(l.company_name) LIKE ? OR LOWER(l.email) LIKE ? OR LOWER(l.city) LIKE ?)');
+    const q = `%${String(search).trim().toLowerCase()}%`;
+    params.push(q, q, q);
+  }
+
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  const rows = await dbAll(
+    `SELECT l.*, c.name AS campaign_name
+     FROM leads l
+     JOIN campaigns c ON c.id = l.campaign_id
+     ${where}
+     ORDER BY l.id DESC
+     LIMIT 500`,
+    ...params
+  );
+
+  res.json(rows);
+});
+
+app.post('/api/leads', async (req, res) => {
+  const b = req.body || {};
+  const campaignId = Number(b.campaignId || b.campaign_id);
+  const email = String(b.email || '').trim().toLowerCase();
+  const companyName = String(b.company_name || b.companyName || '').trim();
+
+  if (!campaignId || !email || !companyName) {
+    return res.status(400).json({ error: 'Kampanya, firma adı ve e-posta zorunludur.' });
+  }
+  if (!isValidBusinessEmail(email)) {
+    return res.status(400).json({ error: 'Geçersiz e-posta adresi formatı.' });
+  }
+
+  const mxOk = await verifyEmailMx(email);
+  const now = new Date().toISOString();
+  const scheduledFor = b.scheduled_for || null;
+  const status = scheduledFor ? 'scheduled' : 'pending';
+
+  const result = await dbRun(
+    `INSERT OR IGNORE INTO leads (
+      campaign_id, company_name, email, website, phone, city, sector,
+      source, mx_verified, status, scheduled_for, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?, ?)`,
+    campaignId,
+    companyName,
+    email,
+    String(b.website || '').trim(),
+    String(b.phone || '').trim(),
+    String(b.city || '').trim(),
+    String(b.sector || '').trim(),
+    mxOk ? 1 : 0,
+    status,
+    scheduledFor,
+    now
+  );
+
+  if (result.changes === 0) {
+    return res.status(409).json({ error: 'Bu e-posta adresi bu kampanyada zaten kayıtlı.' });
+  }
+
+  res.status(201).json(await dbGet('SELECT * FROM leads WHERE id = ?', Number(result.lastInsertRowid)));
+});
+
+app.post('/api/leads/import-csv', async (req, res) => {
+  const { campaignId, csvText } = req.body || {};
+  const cid = Number(campaignId);
+  if (!cid || !csvText) {
+    return res.status(400).json({ error: 'Kampanya ve CSV içeriği gerekli.' });
+  }
+
+  const lines = String(csvText)
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  let added = 0;
+  let skipped = 0;
+  const now = new Date().toISOString();
+
+  for (const line of lines) {
+    const parts = line.split(/[;,|\t]/).map((p) => p.trim().replace(/^"|"$/g, ''));
+    const emailPart = parts.find((p) => p.includes('@'));
+    if (!emailPart || !isValidBusinessEmail(emailPart)) {
+      skipped++;
+      continue;
+    }
+    const email = emailPart.toLowerCase();
+    const otherParts = parts.filter((p) => p !== emailPart);
+    const company = otherParts[0] || email.split('@')[1].split('.')[0];
+    const city = otherParts[1] || '';
+    const website = otherParts[2] || '';
+
+    const r = await dbRun(
+      `INSERT OR IGNORE INTO leads (
+        campaign_id, company_name, email, city, website, source, mx_verified, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, 'csv', 0, 'pending', ?)`,
+      cid,
+      company,
+      email,
+      city,
+      website,
+      now
+    );
+    if (r.changes > 0) added++;
+    else skipped++;
+  }
+
+  res.json({ ok: true, added, skipped });
+});
+
+app.put('/api/leads/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  const existing = await dbGet('SELECT * FROM leads WHERE id = ?', id);
+  if (!existing) return res.status(404).json({ error: 'Kayıt bulunamadı.' });
+
+  const b = req.body || {};
+  const scheduledFor =
+    b.scheduled_for !== undefined ? b.scheduled_for || null : existing.scheduled_for;
+  let status = b.status !== undefined ? b.status : existing.status;
+  if (b.scheduled_for !== undefined && existing.status !== 'sent') {
+    status = scheduledFor ? 'scheduled' : 'pending';
+  }
+
+  await dbRun(
+    `UPDATE leads SET
+      company_name = ?, city = ?, website = ?, phone = ?, scheduled_for = ?, status = ?
+     WHERE id = ?`,
+    b.company_name !== undefined ? String(b.company_name).trim() : existing.company_name,
+    b.city !== undefined ? String(b.city).trim() : existing.city,
+    b.website !== undefined ? String(b.website).trim() : existing.website,
+    b.phone !== undefined ? String(b.phone).trim() : existing.phone,
+    scheduledFor,
+    status,
+    id
+  );
+
+  res.json(await dbGet('SELECT * FROM leads WHERE id = ?', id));
+});
+
+app.delete('/api/leads/:id', async (req, res) => {
+  await dbRun('DELETE FROM leads WHERE id = ?', Number(req.params.id));
+  res.json({ ok: true });
+});
+
+app.post('/api/leads/:id/send-now', async (req, res) => {
+  const id = Number(req.params.id);
+  const lead = await dbGet('SELECT * FROM leads WHERE id = ?', id);
+  if (!lead) return res.status(404).json({ error: 'Alıcı bulunamadı.' });
+  const campaign = await dbGet('SELECT * FROM campaigns WHERE id = ?', lead.campaign_id);
+  if (!campaign) return res.status(404).json({ error: 'Kampanya bulunamadı.' });
+
+  const result = await dispatchEmailToLead({ campaign, lead });
+  res.json(result);
+});
+
+app.post('/api/leads/:id/unsubscribe', async (req, res) => {
+  const id = Number(req.params.id);
+  const lead = await dbGet('SELECT * FROM leads WHERE id = ?', id);
+  if (!lead) return res.status(404).json({ error: 'Alıcı bulunamadı.' });
+
+  const now = new Date().toISOString();
+  await dbRun(
+    `INSERT OR IGNORE INTO suppression_list (email, reason, created_at) VALUES (?, ?, ?)`,
+    lead.email.toLowerCase(),
+    'Panelden kara listeye eklendi',
+    now
+  );
+  await dbRun(
+    `UPDATE leads SET status = 'unsubscribed' WHERE LOWER(email) = ?`,
+    lead.email.toLowerCase()
+  );
+  res.json({ ok: true });
+});
+
+// Calendar Scheduled Slots
+app.get('/api/schedule/slots', async (_req, res) => {
+  const slots = await dbAll(
+    `SELECT s.*, c.name AS campaign_name
+     FROM scheduled_slots s
+     JOIN campaigns c ON c.id = s.campaign_id
+     ORDER BY datetime(s.run_at) ASC`
+  );
+  res.json(slots);
+});
+
+app.post('/api/schedule/slots', async (req, res) => {
+  const b = req.body || {};
+  const campaignId = Number(b.campaign_id || b.campaignId);
+  const runAt = String(b.run_at || b.runAt || '').trim();
+  if (!campaignId || !runAt || Number.isNaN(new Date(runAt).getTime())) {
+    return res.status(400).json({ error: 'Kampanya ve geçerli bir tarih/saat seçin.' });
+  }
+
+  const now = new Date().toISOString();
+  const result = await dbRun(
+    `INSERT INTO scheduled_slots (
+      campaign_id, run_at, batch_size, spacing_seconds, note, status, created_at
+    ) VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
+    campaignId,
+    new Date(runAt).toISOString(),
+    Math.max(1, Math.min(200, Number(b.batch_size) || 15)),
+    Math.max(10, Math.min(3600, Number(b.spacing_seconds) || 30)),
+    String(b.note || '').trim(),
+    now
+  );
+
+  res.status(201).json(
+    await dbGet(
+      `SELECT s.*, c.name AS campaign_name
+       FROM scheduled_slots s JOIN campaigns c ON c.id = s.campaign_id
+       WHERE s.id = ?`,
+      Number(result.lastInsertRowid)
+    )
+  );
+});
+
+app.delete('/api/schedule/slots/:id', async (req, res) => {
+  await dbRun('DELETE FROM scheduled_slots WHERE id = ?', Number(req.params.id));
+  res.json({ ok: true });
+});
+
+app.post('/api/scheduler/tick', async (_req, res) => {
+  const result = await runSchedulerTick();
+  res.json({ ...result, schedulerState });
+});
+
+// Dispatch Logs & CSV Report Export
+app.get('/api/logs', async (req, res) => {
+  const { status, search, campaignId } = req.query;
+  const clauses = [];
+  const params = [];
+
+  if (campaignId && campaignId !== 'all') {
+    clauses.push('campaign_id = ?');
+    params.push(Number(campaignId));
+  }
+  if (status && status !== 'all') {
+    clauses.push('status = ?');
+    params.push(String(status));
+  }
+  if (search) {
+    clauses.push('(LOWER(company_name) LIKE ? OR LOWER(recipient_email) LIKE ? OR LOWER(subject) LIKE ?)');
+    const q = `%${String(search).trim().toLowerCase()}%`;
+    params.push(q, q, q);
+  }
+
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  const rows = await dbAll(
+    `SELECT * FROM dispatch_logs ${where} ORDER BY id DESC LIMIT 300`,
+    ...params
+  );
+  res.json(rows);
+});
+
+app.get('/api/logs/export.csv', async (_req, res) => {
+  const rows = await dbAll('SELECT * FROM dispatch_logs ORDER BY id DESC');
+  const header = 'ID;Tarih;Kampanya;Firma;E-posta;Konu;Durum;Mod;Hata\n';
+  const body = rows
+    .map((r) =>
+      [
+        r.id,
+        new Date(r.sent_at).toLocaleString('tr-TR'),
+        r.campaign_name,
+        r.company_name,
+        r.recipient_email,
+        r.subject,
+        r.status,
+        r.mode,
+        r.error_message || '',
+      ]
+        .map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`)
+        .join(';')
+    )
+    .join('\n');
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="rotamail-rapor.csv"');
+  res.send('\uFEFF' + header + body);
+});
+
+// Settings & SMTP Test
+app.get('/api/settings', async (_req, res) => {
+  res.json({
+    settings: await getPublicSettings(),
+    presets: SMTP_PRESETS,
+  });
+});
+
+app.put('/api/settings', async (req, res) => {
+  const updated = await saveSettings(req.body || {});
+  if (
+    'keepalive_enabled' in (req.body || {}) ||
+    'keepalive_url' in (req.body || {}) ||
+    'keepalive_interval_minutes' in (req.body || {})
+  ) {
+    await reloadKeepAliveTimer();
+  }
+  res.json({ settings: updated });
+});
+
+app.post('/api/settings/test-smtp', async (req, res) => {
+  try {
+    const result = await verifySmtpConnection(req.body || null);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.post('/api/settings/send-test', async (req, res) => {
+  try {
+    const result = await sendTestEmail({
+      toEmail: req.body?.toEmail,
+      campaignId: req.body?.campaignId ? Number(req.body.campaignId) : null,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// Suppression List
+app.get('/api/suppression', async (_req, res) => {
+  res.json(await dbAll('SELECT * FROM suppression_list ORDER BY created_at DESC'));
+});
+
+app.post('/api/suppression', async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const reason = String(req.body?.reason || 'Manuel eklendi').trim();
+  if (!email || !email.includes('@')) {
+    return res.status(400).json({ error: 'Geçerli bir e-posta adresi girin.' });
+  }
+  await dbRun(
+    `INSERT OR REPLACE INTO suppression_list (email, reason, created_at) VALUES (?, ?, ?)`,
+    email,
+    reason,
+    new Date().toISOString()
+  );
+  await dbRun(`UPDATE leads SET status = 'unsubscribed' WHERE LOWER(email) = ?`, email);
+  res.status(201).json({ ok: true });
+});
+
+app.delete('/api/suppression/:email', async (req, res) => {
+  const email = decodeURIComponent(req.params.email).toLowerCase();
+  await dbRun('DELETE FROM suppression_list WHERE email = ?', email);
+  res.json({ ok: true });
+});
+
+// Serve built React frontend + PWA files
+if (fs.existsSync(CLIENT_DIST)) {
+  app.use(express.static(CLIENT_DIST));
+  app.get('/{*splat}', (req, res, next) => {
+    if (req.path.startsWith('/api')) return next();
+    res.sendFile(path.join(CLIENT_DIST, 'index.html'));
+  });
+}
+
+// Express 5 error handler
+app.use((err, _req, res, _next) => {
+  console.error('Sunucu hatası:', err);
+  res.status(500).json({ error: err?.message || 'Beklenmeyen bir sunucu hatası oluştu.' });
+});
+
+await initDatabase();
+await reloadKeepAliveTimer();
+
+app.listen(PORT, HOST, () => {
+  console.log(
+    `RotaMail sunucusu çalışıyor: http://localhost:${PORT} (DB: ${DB_DRIVER}, Keep-Alive: ${
+      keepAliveRuntime.active ? `${keepAliveRuntime.intervalMinutes} dk` : 'kapalı'
+    })`
+  );
+  startScheduler();
+});

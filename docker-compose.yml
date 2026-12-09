@@ -1,0 +1,18 @@
+services:
+  rotamail:
+    build: .
+    container_name: rotamail
+    restart: unless-stopped
+    ports:
+      - "3847:3847"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - NODE_ENV=production
+      - PORT=3847
+      - DATA_DIR=/app/data
+      # İsteğe bağlı sabit güvenlik anahtarları (boşsa data/.secrets.json içine otomatik üretilir):
+      # - JWT_ACCESS_SECRET=uzun-rastgele-anahtar-1
+      # - JWT_REFRESH_SECRET=uzun-rastgele-anahtar-2
+      # - ENCRYPTION_KEY=uzun-rastgele-anahtar-3
+      # - CRON_SECRET=harici-cron-anahtari

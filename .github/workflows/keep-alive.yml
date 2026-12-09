@@ -1,0 +1,19 @@
+name: RotaMail Render Keep-Alive Backup
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wake Render & Run Scheduler Tick
+        if: ${{ secrets.ROTAMAIL_URL != '' }}
+        run: |
+          if [ -n "${{ secrets.CRON_SECRET }}" ]; then
+            curl -fsS -H "x-cron-secret: ${{ secrets.CRON_SECRET }}" "${{ secrets.ROTAMAIL_URL }}/api/cron/tick" || true
+          else
+            curl -fsS "${{ secrets.ROTAMAIL_URL }}/api/ping?source=external" || true
+          fi
