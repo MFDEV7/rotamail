@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Ban,
   CalendarPlus,
+  Check,
   CheckCircle2,
   Compass,
   ExternalLink,
+  Globe,
   Loader2,
   Plus,
   Search,
@@ -16,6 +18,8 @@ import {
 import {
   api,
   type Campaign,
+  type CountryGroup,
+  type CountryItem,
   type DiscoveryProgress,
   type Lead,
   formatDateTimeTR,
@@ -40,12 +44,19 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
   const [selectedCampaignId, setSelectedCampaignId] = useState<number>(campaigns[0]?.id || 0);
   const [keywords, setKeywords] = useState('');
   const [cities, setCities] = useState('');
-  const [maxLeads, setMaxLeads] = useState(25);
+  const [selectedCountries, setSelectedCountries] = useState<string[]>(['TR']);
+  const [allCountries, setAllCountries] = useState<CountryItem[]>([]);
+  const [countryGroups, setCountryGroups] = useState<CountryGroup[]>([]);
+  const [countrySearch, setCountrySearch] = useState('');
+  const [showAllCountries, setShowAllCountries] = useState(false);
+
+  const [maxLeads, setMaxLeads] = useState(30);
   const [progress, setProgress] = useState<DiscoveryProgress | null>(null);
   const [discovering, setDiscovering] = useState(false);
 
   const [leads, setLeads] = useState<Lead[]>([]);
   const [statusFilter, setStatusFilter] = useState('all');
+  const [countryFilter, setCountryFilter] = useState('all');
   const [search, setSearch] = useState('');
   const [sendingId, setSendingId] = useState<number | null>(null);
 
@@ -59,18 +70,35 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
     company_name: '',
     email: '',
     city: '',
+    country: 'TR',
     website: '',
     scheduled_for: '',
   });
   const [csvText, setCsvText] = useState('');
 
-  // Sync default campaign selection
+  useEffect(() => {
+    api
+      .getDiscoveryCountries()
+      .then((res) => {
+        setAllCountries(res.countries);
+        setCountryGroups(res.groups);
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     if (!selectedCampaignId && campaigns.length > 0) {
       const first = campaigns[0];
       setSelectedCampaignId(first.id);
       setKeywords(first.keywords);
       setCities(first.cities);
+      if (first.countries) {
+        const parsed = first.countries
+          .split(',')
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean);
+        if (parsed.length > 0) setSelectedCountries(parsed);
+      }
     }
   }, [campaigns, selectedCampaignId]);
 
@@ -80,7 +108,54 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
     if (camp) {
       setKeywords(camp.keywords);
       setCities(camp.cities);
+      if (camp.countries) {
+        const parsed = camp.countries
+          .split(',')
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean);
+        setSelectedCountries(parsed.length > 0 ? parsed : ['TR']);
+      }
     }
+  };
+
+  const countryNameMap = useMemo(
+    () => new Map(allCountries.map((c) => [c.code, c.name])),
+    [allCountries]
+  );
+
+  const visibleCountries = useMemo(() => {
+    const q = countrySearch.trim().toLowerCase();
+    const list = q
+      ? allCountries.filter(
+          (c) => c.name.toLowerCase().includes(q) || c.code.toLowerCase().includes(q)
+        )
+      : allCountries;
+    return showAllCountries || q ? list : list.slice(0, 14);
+  }, [allCountries, countrySearch, showAllCountries]);
+
+  const toggleCountry = (code: string) => {
+    setSelectedCountries((prev) =>
+      prev.includes(code) ? prev.filter((c) => c !== code) : [...prev, code]
+    );
+  };
+
+  const applyGroup = (codes: string[]) => {
+    setSelectedCountries((prev) => {
+      const allIncluded = codes.every((c) => prev.includes(c));
+      if (allIncluded) {
+        const remaining = prev.filter((c) => !codes.includes(c));
+        return remaining.length > 0 ? remaining : ['TR'];
+      }
+      return Array.from(new Set([...prev, ...codes]));
+    });
+  };
+
+  const selectAllCountries = () => {
+    setSelectedCountries(allCountries.map((c) => c.code));
+  };
+
+  const clearCountries = () => {
+    setSelectedCountries([]);
   };
 
   const loadLeads = async () => {
@@ -88,6 +163,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       const rows = await api.getLeads({
         campaignId: selectedCampaignId || 'all',
         status: statusFilter,
+        country: countryFilter,
         search,
       });
       setLeads(rows);
@@ -98,9 +174,8 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
 
   useEffect(() => {
     loadLeads();
-  }, [selectedCampaignId, statusFilter, search]);
+  }, [selectedCampaignId, statusFilter, countryFilter, search]);
 
-  // Poll discovery progress while running
   useEffect(() => {
     if (!selectedCampaignId) return;
     let stop = false;
@@ -138,16 +213,23 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       onToast('Önce bir kampanya seçin.', 'err');
       return;
     }
+    if (selectedCountries.length === 0) {
+      onToast('En az bir hedef ülke seçin.', 'err');
+      return;
+    }
     try {
       setDiscovering(true);
       const res = await api.startDiscovery({
         campaignId: selectedCampaignId,
         keywords,
         cities,
+        countries: selectedCountries,
         maxLeads,
       });
       setProgress(res.state);
-      onToast('Ücretsiz piyasa taraması başlatıldı — canlı akışı aşağıdan izleyebilirsin.');
+      onToast(
+        `${selectedCountries.length} ülke için küresel firma taraması başlatıldı.`
+      );
     } catch (err) {
       setDiscovering(false);
       onToast(err instanceof Error ? err.message : 'Tarama başlatılamadı', 'err');
@@ -163,11 +245,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       } else if (res.status === 'skipped') {
         onToast(`Atlandı: ${res.reason}`);
       } else {
-        onToast(
-          res.mode === 'dry_run'
-            ? `${lead.company_name} için simülasyon gönderimi kaydedildi.`
-            : `${lead.company_name} adresine e-posta gönderildi.`
-        );
+        onToast(`${lead.company_name} (${lead.email}) adresine e-posta gönderildi.`);
       }
       await loadLeads();
       onGlobalRefresh();
@@ -189,7 +267,14 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
           : null,
       });
       setShowManualModal(false);
-      setManualForm({ company_name: '', email: '', city: '', website: '', scheduled_for: '' });
+      setManualForm({
+        company_name: '',
+        email: '',
+        city: '',
+        country: 'TR',
+        website: '',
+        scheduled_for: '',
+      });
       onToast('Firma alıcı listesine eklendi.');
       loadLeads();
       onGlobalRefresh();
@@ -246,12 +331,20 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
     onGlobalRefresh();
   };
 
+  const discoveredCountryCodes = useMemo(() => {
+    const s = new Set<string>();
+    for (const l of leads) {
+      if (l.country) s.add(l.country.toUpperCase());
+    }
+    return Array.from(s).sort();
+  }, [leads]);
+
   return (
     <div className="space-y-6">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
-          <div className="kicker mb-1">02 / 100% Ücretsiz Otomatik Piyasa Tarayıcı</div>
+          <div className="kicker mb-1">02 / Küresel &amp; Çok Dilli Firma Tarayıcı</div>
           <h1 className="text-2xl sm:text-[32px] font-bold tracking-tight leading-tight">
             Hedef Kitle Bulucu
           </h1>
@@ -277,20 +370,125 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
         </div>
       </div>
 
-      {/* Automated Free Discovery Engine Card */}
+      {/* Global Automated Discovery Engine */}
       <div className="ledger-card p-5 sm:p-6 space-y-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 pb-4 border-b border-border">
           <div>
-            <h2 className="text-lg font-bold">Otomatik Firma ve E-posta Keşfi</h2>
+            <h2 className="text-lg font-bold flex items-center gap-2">
+              <Globe size={18} className="text-accent" />
+              Yurt İçi &amp; Yurt Dışı Otomatik Firma Keşfi
+            </h2>
             <p className="text-[13.5px] text-muted mt-0.5">
-              OpenStreetMap açık işletme dizinlerini tarar, firmaların kamuya açık web sitelerinden kurumsal e-posta adreslerini çıkarır, DNS MX kaydını doğrular ve mükerrer kayıtları eler.
+              Seçtiğin tek bir ülkeyi veya toplu olarak tüm bölgeleri tarar; farklı dillerdeki
+              iletişim ve impressum sayfalarından kurumsal e-postaları çıkarıp MX kaydını doğrular.
             </p>
           </div>
-          <span className="font-mono text-[11px] px-2.5 py-1 rounded-full bg-success-soft text-success self-start md:self-center shrink-0">
-            0 TL · API ANAHTARSIZ
+          <span className="font-mono text-[11px] px-2.5 py-1 rounded-full bg-surface-subtle border border-border text-ink self-start md:self-center shrink-0">
+            {selectedCountries.length} ÜLKE SEÇİLİ
           </span>
         </div>
 
+        {/* Country Selector: Regional Bulk + Single Country Chips */}
+        <div className="space-y-3 p-4 rounded-[8px] bg-surface-subtle border border-border">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="kicker">Hedef Ülkeler (Toplu Bölge veya Tek Tek Seçim)</div>
+            <div className="flex items-center gap-2 text-[12px]">
+              <button
+                type="button"
+                onClick={selectAllCountries}
+                className="text-accent font-medium hover:underline"
+              >
+                Tümünü Seç ({allCountries.length})
+              </button>
+              <span className="text-border-strong">·</span>
+              <button
+                type="button"
+                onClick={clearCountries}
+                className="text-muted hover:text-ink"
+              >
+                Temizle
+              </button>
+            </div>
+          </div>
+
+          {/* Regional Bulk Buttons */}
+          <div className="flex flex-wrap gap-1.5">
+            {countryGroups.map((g) => {
+              const allActive =
+                g.codes.length > 0 && g.codes.every((c) => selectedCountries.includes(c));
+              return (
+                <button
+                  key={g.id}
+                  type="button"
+                  onClick={() => applyGroup(g.codes)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] text-[12px] font-medium border transition-colors ${
+                    allActive
+                      ? 'bg-accent text-accent-contrast border-accent'
+                      : 'bg-surface text-ink border-border hover:border-accent'
+                  }`}
+                >
+                  {allActive && <Check size={12} />}
+                  <span>{g.label}</span>
+                  <span className="font-mono text-[10.5px] opacity-75">({g.codes.length})</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Individual Country Picker + Search */}
+          <div className="pt-2 border-t border-border space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="relative w-full sm:w-64">
+                <Search
+                  size={13}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-muted pointer-events-none"
+                />
+                <input
+                  type="text"
+                  value={countrySearch}
+                  onChange={(e) => setCountrySearch(e.target.value)}
+                  placeholder="Ülke ara (Almanya, DE, ABD...)"
+                  className="field-input pl-8 py-1 text-[12.5px]"
+                />
+              </div>
+
+              {!countrySearch && allCountries.length > 14 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllCountries((v) => !v)}
+                  className="text-[12px] font-medium text-accent hover:underline"
+                >
+                  {showAllCountries
+                    ? 'Daha az ülke göster'
+                    : `Tüm ülkeleri göster (${allCountries.length})`}
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {visibleCountries.map((c) => {
+                const active = selectedCountries.includes(c.code);
+                return (
+                  <button
+                    key={c.code}
+                    type="button"
+                    onClick={() => toggleCountry(c.code)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] text-[12px] border transition-colors ${
+                      active
+                        ? 'bg-accent-soft text-accent border-accent font-semibold'
+                        : 'bg-surface text-muted border-border hover:text-ink hover:border-border-strong'
+                    }`}
+                  >
+                    <span className="font-mono text-[10.5px] opacity-80">{c.code}</span>
+                    <span>{c.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Campaign, Keywords, Optional Cities, Target Count */}
         <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
           <div className="md:col-span-3">
             <label className="block kicker mb-1.5">Hedef Kampanya</label>
@@ -313,19 +511,26 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
               type="text"
               value={keywords}
               onChange={(e) => setKeywords(e.target.value)}
-              placeholder="lojistik, nakliye, taşımacılık, antrepo"
+              placeholder="lojistik, freight, spedition, nakliye"
               className="field-input"
             />
           </div>
 
           <div className="md:col-span-3">
-            <label className="block kicker mb-1.5">Hedef Şehirler</label>
+            <label className="block kicker mb-1.5">
+              Şehirler {selectedCountries.length > 1 ? '(Çoklu ülkede tüm ülke taranır)' : '(Opsiyonel)'}
+            </label>
             <input
               type="text"
               value={cities}
               onChange={(e) => setCities(e.target.value)}
-              placeholder="İstanbul, Kocaeli, İzmir"
-              className="field-input"
+              disabled={selectedCountries.length > 1}
+              placeholder={
+                selectedCountries.length > 1
+                  ? 'Seçili tüm ülkeler geneli'
+                  : 'Boş = tüm ülke (veya İstanbul, Hamburg)'
+              }
+              className="field-input disabled:opacity-60"
             />
           </div>
 
@@ -344,23 +549,32 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
 
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="text-[12.5px] text-muted">
-            İpucu: Kampanya ayarlarında <strong>Otomatik Keşif</strong> açıksa kuyruk 5 firmanın altına düştüğünde sistem kendiliğinden yeni firmalar arar.
+            Seçili ülkeler:{' '}
+            <strong className="text-ink">
+              {selectedCountries.length === 0
+                ? 'Yok'
+                : selectedCountries
+                    .slice(0, 8)
+                    .map((c) => countryNameMap.get(c) || c)
+                    .join(', ') +
+                  (selectedCountries.length > 8 ? ` +${selectedCountries.length - 8} ülke` : '')}
+            </strong>
           </div>
           <button
             type="button"
-            disabled={discovering}
+            disabled={discovering || selectedCountries.length === 0}
             onClick={startDiscovery}
-            className="btn-primary min-w-[230px]"
+            className="btn-primary min-w-[240px]"
           >
             {discovering ? (
               <>
                 <Loader2 size={15} className="animate-spin" />
-                Piyasa Taranıyor...
+                Ülkeler Taranıyor...
               </>
             ) : (
               <>
                 <Compass size={15} />
-                Piyasayı Tara ve E-posta Bul
+                Seçili Ülkeleri Tara ve Bul
               </>
             )}
           </button>
@@ -408,9 +622,9 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
         )}
       </div>
 
-      {/* Leads List Table */}
+      {/* Leads List */}
       <div className="ledger-card overflow-hidden">
-        <div className="p-5 border-b border-border flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div className="p-5 border-b border-border flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
             <div className="kicker mb-0.5">Alıcı Havuzu ({leads.length} kayıt)</div>
             <h2 className="text-lg font-bold">Bulunan Firmalar ve Gönderim Kuyruğu</h2>
@@ -427,9 +641,22 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Firma, e-posta, şehir..."
-                className="field-input pl-9 w-52 py-1.5 text-[13px]"
+                className="field-input pl-9 w-48 sm:w-52 py-1.5 text-[13px]"
               />
             </div>
+
+            <select
+              value={countryFilter}
+              onChange={(e) => setCountryFilter(e.target.value)}
+              className="field-input w-auto py-1.5 text-[12.5px] font-mono"
+            >
+              <option value="all">Tüm Ülkeler</option>
+              {Array.from(new Set([...discoveredCountryCodes, ...selectedCountries])).map((code) => (
+                <option key={code} value={code}>
+                  {code} · {countryNameMap.get(code) || code}
+                </option>
+              ))}
+            </select>
 
             <div className="flex items-center rounded-[7px] border border-border p-0.5 bg-surface-subtle text-[12px] overflow-x-auto">
               {[
@@ -458,7 +685,8 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
           <div className="p-10 text-center space-y-2">
             <div className="font-display text-lg font-semibold">Bu filtrede firma bulunmuyor</div>
             <p className="text-[13.5px] text-muted">
-              Yukarıdaki "Piyasayı Tara ve E-posta Bul" butonuna tıklayarak sektöründeki firmaları otomatik toplayabilir veya elindeki listeyi CSV ile yapıştırabilirsin.
+              Yukarıdan hedef ülkelerini seçip &quot;Seçili Ülkeleri Tara ve Bul&quot; butonuna
+              tıklayarak yurt içi ve yurt dışından doğrulanmış kurumsal e-postaları toplayabilirsin.
             </p>
           </div>
         ) : (
@@ -486,6 +714,9 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-muted">
+                      <span className="font-mono px-1.5 py-0.5 rounded bg-surface-subtle text-ink">
+                        {lead.country || 'TR'}
+                      </span>
                       {lead.city && <span>{lead.city}</span>}
                       {lead.mx_verified === 1 && (
                         <span className="font-mono text-success">MX ✓</span>
@@ -558,7 +789,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                   <tr className="border-b border-border bg-surface-subtle text-[11px] font-mono uppercase tracking-[0.07em] text-muted">
                     <th className="py-2.5 px-3.5">Firma</th>
                     <th className="py-2.5 px-3.5">E-posta &amp; Doğrulama</th>
-                    <th className="py-2.5 px-3.5">Şehir</th>
+                    <th className="py-2.5 px-3.5">Ülke / Şehir</th>
                     <th className="py-2.5 px-3.5">Durum / Planlı Tarih</th>
                     <th className="py-2.5 px-3.5 text-right">İşlemler</th>
                   </tr>
@@ -595,8 +826,11 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                           )}
                         </td>
 
-                        <td className="py-3 px-3.5 text-[13px] text-muted whitespace-nowrap">
-                          {lead.city || '—'}
+                        <td className="py-3 px-3.5 text-[13px] whitespace-nowrap">
+                          <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-surface-subtle text-ink mr-1.5">
+                            {lead.country || 'TR'}
+                          </span>
+                          <span className="text-muted">{lead.city || '—'}</span>
                         </td>
 
                         <td className="py-3 px-3.5 whitespace-nowrap">
@@ -640,7 +874,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                                   type="button"
                                   disabled={sendingId === lead.id}
                                   onClick={() => handleSendNow(lead)}
-                                  title="Şimdi tek seferlik gönder"
+                                  title="Şimdi gönder"
                                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[6px] bg-accent-soft text-accent font-medium text-[12px] hover:bg-accent hover:text-accent-contrast transition-colors"
                                 >
                                   {sendingId === lead.id ? (
@@ -655,7 +889,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                             <button
                               type="button"
                               onClick={() => handleUnsubscribe(lead)}
-                              title="Kara listeye al (bir daha mail gitmez)"
+                              title="Kara listeye al"
                               className="p-1.5 rounded-[6px] border border-border text-muted hover:text-warning hover:border-warning transition-colors"
                             >
                               <Ban size={14} />
@@ -708,7 +942,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                   required
                   value={manualForm.company_name}
                   onChange={(e) => setManualForm({ ...manualForm, company_name: e.target.value })}
-                  placeholder="Örn: Marmara Ekspres Lojistik A.Ş."
+                  placeholder="Firma adı"
                   className="field-input"
                 />
               </div>
@@ -719,29 +953,43 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                   type="email"
                   value={manualForm.email}
                   onChange={(e) => setManualForm({ ...manualForm, email: e.target.value })}
-                  placeholder="operasyon@marmaraekspres.com.tr"
+                  placeholder="info@firma.com"
                   className="field-input font-mono"
                 />
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
+                  <label className="block kicker mb-1">Ülke</label>
+                  <select
+                    value={manualForm.country}
+                    onChange={(e) => setManualForm({ ...manualForm, country: e.target.value })}
+                    className="field-input"
+                  >
+                    {allCountries.map((c) => (
+                      <option key={c.code} value={c.code}>
+                        {c.code} · {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
                   <label className="block kicker mb-1">Şehir</label>
                   <input
                     value={manualForm.city}
                     onChange={(e) => setManualForm({ ...manualForm, city: e.target.value })}
-                    placeholder="İstanbul"
+                    placeholder="İstanbul / Hamburg"
                     className="field-input"
                   />
                 </div>
-                <div>
-                  <label className="block kicker mb-1">Web Sitesi</label>
-                  <input
-                    value={manualForm.website}
-                    onChange={(e) => setManualForm({ ...manualForm, website: e.target.value })}
-                    placeholder="https://..."
-                    className="field-input"
-                  />
-                </div>
+              </div>
+              <div>
+                <label className="block kicker mb-1">Web Sitesi</label>
+                <input
+                  value={manualForm.website}
+                  onChange={(e) => setManualForm({ ...manualForm, website: e.target.value })}
+                  placeholder="https://..."
+                  className="field-input"
+                />
               </div>
               <div>
                 <label className="block kicker mb-1">Özel Gönderim Tarihi (İsteğe Bağlı)</label>
@@ -791,14 +1039,15 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
               </button>
             </div>
             <p className="text-[13px] text-muted">
-              Her satıra <code className="font-mono">Firma Adı; eposta@domain.com; Şehir</code> biçiminde (veya yalnızca e-posta listesi) yapıştırabilirsin. Mükerrer adresler otomatik atlanır.
+              Her satıra <code className="font-mono">Firma Adı; eposta@domain.com; Şehir</code>{' '}
+              biçiminde yapıştırabilirsin. Mükerrer adresler otomatik atlanır.
             </p>
             <textarea
               required
               rows={7}
               value={csvText}
               onChange={(e) => setCsvText(e.target.value)}
-              placeholder={`Anadolu Nakliyat; info@anadolunakliyat.com.tr; İstanbul\nEge Konteyner Lojistik; satis@egekonteyner.com; İzmir`}
+              placeholder={`Firma Adi; info@firma.com; Hamburg`}
               className="field-input font-mono text-[12.5px]"
             />
             <div className="flex justify-end gap-2">
@@ -842,7 +1091,8 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
               </button>
             </div>
             <p className="text-[13px] text-muted">
-              Bu firmaya e-postanın tam olarak hangi gün ve saatte gönderileceğini belirle. Boş bırakırsan normal otomatik kuyruğa döner.
+              Bu firmaya e-postanın tam olarak hangi gün ve saatte gönderileceğini belirle. Boş
+              bırakırsan normal otomatik kuyruğa döner.
             </p>
             <div>
               <label className="block kicker mb-1">Gönderim Tarihi ve Saati</label>

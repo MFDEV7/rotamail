@@ -41,7 +41,6 @@ const STATUS_META: Record<
   { label: string; className: string }
 > = {
   sent: { label: 'Gönderildi', className: 'bg-success-soft text-success' },
-  simulated: { label: 'Simülasyon', className: 'bg-warning-soft text-warning' },
   failed: { label: 'Hata', className: 'bg-danger-soft text-danger' },
   skipped: { label: 'Atlandı', className: 'bg-surface-subtle text-muted' },
 };
@@ -150,13 +149,13 @@ export function OverviewPage({
         </div>
       </div>
 
-      {/* Mode Warning Banner when in Dry Run */}
-      {dashboard.mode === 'dry_run' && (
-        <div className="ledger-card px-4 py-3 border-l-4 border-l-warning flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      {/* Prompt only when SMTP isn't configured yet */}
+      {!dashboard.smtpConfigured && (
+        <div className="ledger-card px-4 py-3 border-l-4 border-l-accent flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="text-[13.5px]">
-            <span className="font-semibold text-ink">Güvenli Test Modu (Simülasyon) açık:</span>{' '}
+            <span className="font-semibold text-ink">Gönderen e-posta henüz bağlanmadı:</span>{' '}
             <span className="text-muted">
-              Tüm gönderimler ve raporlar gerçekmiş gibi kaydedilir ancak karşı tarafa gerçek mail gitmez. Hazır olduğunda SMTP ayarlarından canlı moda geçebilirsin.
+              Otomatik gönderimlerin başlayabilmesi için Gmail veya kurumsal SMTP hesabını bir kez tanımla.
             </span>
           </div>
           <button
@@ -164,7 +163,7 @@ export function OverviewPage({
             onClick={() => onNavigate('settings')}
             className="btn-secondary shrink-0 text-[13px] py-1.5"
           >
-            SMTP Ayarlarını Aç
+            SMTP Hesabını Bağla
           </button>
         </div>
       )}
@@ -469,8 +468,7 @@ export function OverviewPage({
             <div className="flex items-center rounded-[7px] border border-border p-0.5 bg-surface-subtle text-[12px]">
               {[
                 ['all', 'Tümü'],
-                ['sent', 'Canlı'],
-                ['simulated', 'Simülasyon'],
+                ['sent', 'Gönderildi'],
                 ['failed', 'Hata'],
               ].map(([val, lbl]) => (
                 <button

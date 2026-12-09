@@ -47,7 +47,13 @@ const EVENT_LABELS: Record<string, { label: string; cls: string }> = {
   token_reuse_detected: { label: 'Token Tekrarı', cls: 'bg-danger-soft text-danger' },
 };
 
-const QUICK_PING_MINUTES = [5, 8, 10, 12, 14];
+const QUICK_PING_PRESETS = [
+  { minutes: 10, label: '10 dk' },
+  { minutes: 30, label: '30 dk' },
+  { minutes: 360, label: '6 saat' },
+  { minutes: 720, label: '12 saat' },
+  { minutes: 1440, label: '24 saat' },
+];
 
 export function SettingsPage({
   campaigns,
@@ -145,14 +151,19 @@ export function SettingsPage({
       const updated = await api.saveKeepAliveConfig({
         keepalive_enabled: pingForm.keepalive_enabled,
         keepalive_url: pingForm.keepalive_url,
-        keepalive_interval_minutes: Math.max(1, Math.min(60, Number(pingForm.keepalive_interval_minutes) || 10)),
+        keepalive_interval_minutes: Math.max(
+          1,
+          Math.min(1440, Number(pingForm.keepalive_interval_minutes) || 10)
+        ),
         keepalive_run_scheduler: pingForm.keepalive_run_scheduler,
       });
       setKeepAlive(updated);
       setPingForm(updated.config);
+      const mins = updated.config.keepalive_interval_minutes;
+      const readable = mins >= 60 && mins % 60 === 0 ? `${mins / 60} saatte bir` : `${mins} dakikada bir`;
       onToast(
         updated.config.keepalive_enabled
-          ? `Otomatik Keep-Alive her ${updated.config.keepalive_interval_minutes} dakikada bir çalışacak şekilde ayarlandı.`
+          ? `Keep-Alive ping ${readable} çalışacak şekilde kaydedildi.`
           : 'Otomatik Keep-Alive ping durduruldu.'
       );
       onRefresh();
@@ -298,42 +309,9 @@ export function SettingsPage({
         </div>
       </div>
 
-      {/* SECTION 1: SMTP & MODE */}
+      {/* SECTION 1: SMTP */}
       {section === 'smtp' && (
-        <div className="space-y-5">
-          <div className="ledger-card p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 border-l-4 border-l-accent">
-            <div className="space-y-1">
-              <div className="kicker">Çalışma Modu</div>
-              <div className="text-base font-bold">
-                {settings.dry_run
-                  ? 'Güvenli Test Modu (Simülasyon) — Gerçek Mail Gitmez'
-                  : 'Canlı Gönderim Modu — Gerçek SMTP Aktif'}
-              </div>
-              <p className="text-[13px] text-muted">
-                SMTP bağlantını test ettikten sonra tek tıkla canlı gönderime geçebilirsin.
-              </p>
-            </div>
-
-            <button
-              type="button"
-              onClick={async () => {
-                const next = !settings.dry_run;
-                const res = await api.saveSettings({ dry_run: next });
-                setSettings(res.settings);
-                onToast(
-                  next
-                    ? 'Güvenli Test Moduna geçildi.'
-                    : 'Canlı SMTP Gönderim Modu aktif edildi.'
-                );
-                onRefresh();
-              }}
-              className={settings.dry_run ? 'btn-primary shrink-0' : 'btn-secondary shrink-0'}
-            >
-              {settings.dry_run ? 'Canlı Moda Geç' : 'Test Moduna Dön'}
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
             <form onSubmit={handleSave} className="xl:col-span-7 ledger-card p-5 sm:p-6 space-y-5">
               <div className="flex items-center justify-between border-b border-border pb-3">
                 <div>
@@ -581,7 +559,6 @@ export function SettingsPage({
                 </a>
               </div>
             </div>
-          </div>
         </div>
       )}
 
@@ -636,9 +613,9 @@ export function SettingsPage({
             {/* Ping Interval Selector + Quick Presets */}
             <div className="space-y-2.5">
               <div className="flex items-center justify-between">
-                <label className="kicker">Ping Süresi (Dakika)</label>
+                <label className="kicker">Ping Süresi (Dakika · 1–1440)</label>
                 <span className="font-mono text-[11.5px] text-muted">
-                  Render için önerilen: 8–12 dakika
+                  7/24: 10 dk · Tasarruf: 12–24 saat
                 </span>
               </div>
 
@@ -646,7 +623,7 @@ export function SettingsPage({
                 <input
                   type="number"
                   min={1}
-                  max={60}
+                  max={1440}
                   value={pingForm.keepalive_interval_minutes}
                   onChange={(e) =>
                     setPingForm({
@@ -659,24 +636,33 @@ export function SettingsPage({
                 <span className="text-[13px] text-muted mr-2">dakikada bir</span>
 
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {QUICK_PING_MINUTES.map((m) => (
+                  {QUICK_PING_PRESETS.map((p) => (
                     <button
-                      key={m}
+                      key={p.minutes}
                       type="button"
                       onClick={() =>
-                        setPingForm({ ...pingForm, keepalive_interval_minutes: m })
+                        setPingForm({ ...pingForm, keepalive_interval_minutes: p.minutes })
                       }
                       className={`px-2.5 py-1.5 rounded-[6px] font-mono text-[12px] border transition-colors ${
-                        pingForm.keepalive_interval_minutes === m
+                        pingForm.keepalive_interval_minutes === p.minutes
                           ? 'border-accent bg-accent-soft text-accent font-semibold'
                           : 'border-border bg-surface hover:bg-surface-subtle text-muted'
                       }`}
                     >
-                      {m} dk
+                      {p.label}
                     </button>
                   ))}
                 </div>
               </div>
+
+              {pingForm.keepalive_interval_minutes > 14 && (
+                <div className="text-[12px] text-muted p-2.5 rounded-[7px] bg-surface-subtle border border-border">
+                  Render 15 dakikada uyuduğu için 15 dk üzeri aralıklarda (ör. 12 saatte 1) sunucuyu
+                  dışarıdan uyandırmak gerekir; sağdaki adresi ücretsiz{' '}
+                  <strong className="text-ink">cron-job.org</strong>&apos;da 12 saatte bir çağıracak
+                  şekilde eklediğinde sunucu günde sadece birkaç dakika çalışır ve kotanı korur.
+                </div>
+              )}
             </div>
 
             {/* Target URL */}

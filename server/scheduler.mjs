@@ -34,7 +34,7 @@ async function getTodaySentCount(campaignId = null) {
       `SELECT COUNT(*) AS count FROM dispatch_logs
        WHERE campaign_id = ?
          AND date(sent_at, 'localtime') = date('now', 'localtime')
-         AND status IN ('sent', 'simulated')`,
+         AND status = 'sent'`,
       campaignId
     );
     return Number(row?.count || 0);
@@ -42,7 +42,7 @@ async function getTodaySentCount(campaignId = null) {
   const row = await dbGet(
     `SELECT COUNT(*) AS count FROM dispatch_logs
      WHERE date(sent_at, 'localtime') = date('now', 'localtime')
-       AND status IN ('sent', 'simulated')`
+       AND status = 'sent'`
   );
   return Number(row?.count || 0);
 }
@@ -198,6 +198,7 @@ export async function runSchedulerTick() {
             campaignId: campaign.id,
             keywords: campaign.keywords,
             cities: campaign.cities,
+            countries: campaign.countries || 'TR',
             maxLeads: 30,
           }).catch(() => {});
         }

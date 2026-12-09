@@ -137,7 +137,7 @@ export default function App() {
         onSelect={handleSelectTab}
         dark={dark}
         onToggleDark={() => setDark((d) => !d)}
-        mode={dashboard?.mode || 'dry_run'}
+        smtpConfigured={dashboard?.smtpConfigured ?? false}
         schedulerEnabled={dashboard?.schedulerEnabled ?? true}
         pendingCount={dashboard?.metrics.pendingLeads || 0}
         authEnabled

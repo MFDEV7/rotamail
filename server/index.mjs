@@ -19,8 +19,11 @@ import {
   saveSettings,
 } from './db.mjs';
 import {
+  COUNTRIES,
+  COUNTRY_GROUPS,
   activeDiscoveryState,
   isValidBusinessEmail,
+  normalizeCountryCodes,
   runLeadDiscovery,
   verifyEmailMx,
 } from './leadFinder.mjs';
@@ -511,7 +514,7 @@ app.get('/api/keepalive/status', async (_req, res) => {
 
 app.put('/api/keepalive/config', async (req, res) => {
   const b = req.body || {};
-  const interval = Math.max(1, Math.min(60, Number(b.keepalive_interval_minutes) || 10));
+  const interval = Math.max(1, Math.min(1440, Number(b.keepalive_interval_minutes) || 10));
   await saveSettings({
     keepalive_enabled: Boolean(b.keepalive_enabled),
     keepalive_url: String(b.keepalive_url || '').trim(),
@@ -561,7 +564,7 @@ app.get('/api/dashboard', async (_req, res) => {
       await dbGet(
         `SELECT COUNT(*) AS count FROM dispatch_logs
          WHERE strftime('%Y-%m', sent_at, 'localtime') = strftime('%Y-%m', 'now', 'localtime')
-           AND status IN ('sent', 'simulated')`
+           AND status = 'sent'`
       )
     )?.count || 0
   );
@@ -571,7 +574,7 @@ app.get('/api/dashboard', async (_req, res) => {
       await dbGet(
         `SELECT COUNT(*) AS count FROM dispatch_logs
          WHERE strftime('%Y-%m', sent_at, 'localtime') = strftime('%Y-%m', 'now', 'localtime', '-1 month')
-           AND status IN ('sent', 'simulated')`
+           AND status = 'sent'`
       )
     )?.count || 0
   );
@@ -581,17 +584,13 @@ app.get('/api/dashboard', async (_req, res) => {
       await dbGet(
         `SELECT COUNT(*) AS count FROM dispatch_logs
          WHERE date(sent_at, 'localtime') = date('now', 'localtime')
-           AND status IN ('sent', 'simulated')`
+           AND status = 'sent'`
       )
     )?.count || 0
   );
 
   const totalSent = Number(
-    (
-      await dbGet(
-        `SELECT COUNT(*) AS count FROM dispatch_logs WHERE status IN ('sent', 'simulated')`
-      )
-    )?.count || 0
+    (await dbGet(`SELECT COUNT(*) AS count FROM dispatch_logs WHERE status = 'sent'`))?.count || 0
   );
 
   const totalFailed = Number(
@@ -613,7 +612,6 @@ app.get('/api/dashboard', async (_req, res) => {
   const rawDaily = await dbAll(
     `SELECT date(sent_at, 'localtime') AS day,
             SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS live_sent,
-            SUM(CASE WHEN status = 'simulated' THEN 1 ELSE 0 END) AS simulated_sent,
             SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
      FROM dispatch_logs
      WHERE date(sent_at, 'localtime') >= date('now', 'localtime', '-13 days')
@@ -634,9 +632,7 @@ app.get('/api/dashboard', async (_req, res) => {
     dailySeries.push({
       date: key,
       label: d.toLocaleDateString('tr-TR', { day: '2-digit', month: 'short' }),
-      sent: Number(entry?.live_sent || 0) + Number(entry?.simulated_sent || 0),
-      live: Number(entry?.live_sent || 0),
-      simulated: Number(entry?.simulated_sent || 0),
+      sent: Number(entry?.live_sent || 0),
       failed: Number(entry?.failed || 0),
     });
   }
@@ -644,7 +640,7 @@ app.get('/api/dashboard', async (_req, res) => {
   const monthlySeries = (
     await dbAll(
       `SELECT strftime('%Y-%m', sent_at, 'localtime') AS month,
-              SUM(CASE WHEN status IN ('sent', 'simulated') THEN 1 ELSE 0 END) AS sent,
+              SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sent,
               SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
        FROM dispatch_logs
        GROUP BY month
@@ -694,7 +690,6 @@ app.get('/api/dashboard', async (_req, res) => {
       activeCampaigns,
       totalCampaigns,
     },
-    mode: settings.dry_run ? 'dry_run' : 'live',
     smtpConfigured: Boolean(settings.smtp_user && settings.smtp_pass_configured),
     schedulerEnabled: Boolean(settings.scheduler_enabled),
     schedulerState,
@@ -736,17 +731,18 @@ app.post('/api/campaigns', async (req, res) => {
   const now = new Date().toISOString();
   const result = await dbRun(
     `INSERT INTO campaigns (
-      name, company_name, sector, keywords, cities, subject, body_text,
+      name, company_name, sector, keywords, cities, countries, subject, body_text,
       status, schedule_mode, interval_minutes, daily_limit,
       send_window_start, send_window_end, start_date, end_date,
       single_send_only, auto_discover, auto_discover_interval_hours,
       created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     String(b.name).trim(),
     String(b.company_name || '').trim(),
     String(b.sector || 'Genel B2B').trim(),
     String(b.keywords || '').trim(),
-    String(b.cities || 'İstanbul').trim(),
+    String(b.cities || '').trim(),
+    normalizeCountryCodes(b.countries || 'TR').join(','),
     String(b.subject).trim(),
     String(b.body_text).trim(),
     b.status === 'active' ? 'active' : 'paused',
@@ -777,7 +773,7 @@ app.put('/api/campaigns/:id', async (req, res) => {
   const now = new Date().toISOString();
   await dbRun(
     `UPDATE campaigns SET
-      name = ?, company_name = ?, sector = ?, keywords = ?, cities = ?,
+      name = ?, company_name = ?, sector = ?, keywords = ?, cities = ?, countries = ?,
       subject = ?, body_text = ?, status = ?, schedule_mode = ?,
       interval_minutes = ?, daily_limit = ?, send_window_start = ?,
       send_window_end = ?, start_date = ?, end_date = ?,
@@ -789,6 +785,9 @@ app.put('/api/campaigns/:id', async (req, res) => {
     b.sector !== undefined ? String(b.sector).trim() : existing.sector,
     b.keywords !== undefined ? String(b.keywords).trim() : existing.keywords,
     b.cities !== undefined ? String(b.cities).trim() : existing.cities,
+    b.countries !== undefined
+      ? normalizeCountryCodes(b.countries).join(',')
+      : existing.countries || 'TR',
     b.subject !== undefined ? String(b.subject).trim() : existing.subject,
     b.body_text !== undefined ? String(b.body_text).trim() : existing.body_text,
     b.status !== undefined ? b.status : existing.status,
@@ -838,9 +837,13 @@ app.delete('/api/campaigns/:id', async (req, res) => {
   res.json({ ok: true });
 });
 
-// Automated Free Lead Discovery
+// Automated Free Global Lead Discovery
+app.get('/api/discovery/countries', (_req, res) => {
+  res.json({ countries: COUNTRIES, groups: COUNTRY_GROUPS });
+});
+
 app.post('/api/discovery/start', discoveryLimiter, (req, res) => {
-  const { campaignId, keywords, cities, maxLeads } = req.body || {};
+  const { campaignId, keywords, cities, countries, maxLeads } = req.body || {};
   const cid = Number(campaignId);
   if (!cid) return res.status(400).json({ error: 'Kampanya seçimi gerekli.' });
 
@@ -853,6 +856,7 @@ app.post('/api/discovery/start', discoveryLimiter, (req, res) => {
     campaignId: cid,
     keywords,
     cities,
+    countries: countries ? normalizeCountryCodes(countries) : undefined,
     maxLeads: Math.min(100, Math.max(5, Number(maxLeads) || 30)),
   }).catch(() => {});
 
@@ -882,7 +886,7 @@ app.get('/api/discovery/runs', async (_req, res) => {
 
 // Leads CRUD + CSV Import
 app.get('/api/leads', async (req, res) => {
-  const { campaignId, status, search } = req.query;
+  const { campaignId, status, country, search } = req.query;
   const clauses = [];
   const params = [];
 
@@ -894,10 +898,16 @@ app.get('/api/leads', async (req, res) => {
     clauses.push('l.status = ?');
     params.push(String(status));
   }
+  if (country && country !== 'all') {
+    clauses.push('UPPER(l.country) = ?');
+    params.push(String(country).toUpperCase());
+  }
   if (search) {
-    clauses.push('(LOWER(l.company_name) LIKE ? OR LOWER(l.email) LIKE ? OR LOWER(l.city) LIKE ?)');
+    clauses.push(
+      '(LOWER(l.company_name) LIKE ? OR LOWER(l.email) LIKE ? OR LOWER(l.city) LIKE ? OR LOWER(l.country) LIKE ?)'
+    );
     const q = `%${String(search).trim().toLowerCase()}%`;
-    params.push(q, q, q);
+    params.push(q, q, q, q);
   }
 
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -934,15 +944,16 @@ app.post('/api/leads', async (req, res) => {
 
   const result = await dbRun(
     `INSERT OR IGNORE INTO leads (
-      campaign_id, company_name, email, website, phone, city, sector,
+      campaign_id, company_name, email, website, phone, city, country, sector,
       source, mx_verified, status, scheduled_for, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?, ?)`,
     campaignId,
     companyName,
     email,
     String(b.website || '').trim(),
     String(b.phone || '').trim(),
     String(b.city || '').trim(),
+    String(b.country || 'TR').trim().toUpperCase(),
     String(b.sector || '').trim(),
     mxOk ? 1 : 0,
     status,

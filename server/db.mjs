@@ -232,10 +232,9 @@ const DEFAULT_SETTINGS = {
   smtp_secure: false,
   smtp_user: '',
   smtp_pass: '',
-  from_name: 'Lojistik Operasyon Ekibi',
+  from_name: '',
   from_email: '',
   reply_to: '',
-  dry_run: true,
   scheduler_enabled: true,
   global_daily_limit: 50,
   include_unsubscribe_footer: true,
@@ -257,6 +256,20 @@ export async function initDatabase() {
     } else {
       for (const stmt of SCHEMA_STATEMENTS) {
         localDb.exec(stmt);
+      }
+    }
+
+    // Safe additive schema migrations for existing local & Turso databases
+    const migrations = [
+      `ALTER TABLE campaigns ADD COLUMN countries TEXT NOT NULL DEFAULT 'TR'`,
+      `ALTER TABLE leads ADD COLUMN country TEXT NOT NULL DEFAULT 'TR'`,
+      `ALTER TABLE discovery_runs ADD COLUMN countries TEXT NOT NULL DEFAULT 'TR'`,
+    ];
+    for (const sql of migrations) {
+      try {
+        await dbRun(sql);
+      } catch {
+        // Column already exists
       }
     }
 
@@ -289,17 +302,17 @@ export async function initDatabase() {
           send_window_start, send_window_end, single_send_only,
           auto_discover, auto_discover_interval_hours, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        'Lojistik & Nakliye İş Birliği',
-        'Örnek Lojistik A.Ş.',
+        'Lojistik İş Birliği',
+        '',
         'Lojistik ve Taşımacılık',
         'lojistik, nakliye, uluslararası taşımacılık, kargo, antrepo, gümrük',
         'İstanbul, Kocaeli, İzmir',
-        '{{firma_adi}} için Yurtiçi & Uluslararası Lojistik Çözüm Ortaklığı',
+        '{{firma_adi}} — Taşımacılık ve Lojistik Çözüm Ortaklığı',
         `Merhaba {{firma_adi}} Yetkilisi,
 
-{{sehir}} bölgesindeki tedarik zinciri ve taşımacılık operasyonlarınızı inceledik. {{gonderen_adi}} olarak karayolu, parsiyel ve depolama süreçlerinde zamanında teslimat ve rekabetçi navlun çözümleri sunuyoruz.
+{{sehir}} bölgesindeki sevkiyat ve taşımacılık süreçleriniz için çözüm ortağı olmak isteriz. Karayolu, parsiyel ve depolama operasyonlarında düzenli hat ve rekabetçi navlun desteği sağlıyoruz.
 
-Mevcut sevkiyat hatlarınız için karşılaştırmalı bir teklif paylaşmamızı isterseniz bu e-postaya kısaca yanıt vermeniz yeterli.
+Uygun görürseniz mevcut hatlarınız için güncel fiyat teklifimizi paylaşabiliriz.
 
 İyi çalışmalar dileriz,
 {{gonderen_adi}}`,
@@ -393,7 +406,7 @@ export async function hasEverBeenSent(email, campaignId = null) {
   if (campaignId != null) {
     const row = await dbGet(
       `SELECT id FROM dispatch_logs
-       WHERE LOWER(recipient_email) = ? AND campaign_id = ? AND status IN ('sent', 'simulated')
+       WHERE LOWER(recipient_email) = ? AND campaign_id = ? AND status = 'sent'
        LIMIT 1`,
       normalized,
       campaignId
@@ -402,7 +415,7 @@ export async function hasEverBeenSent(email, campaignId = null) {
   }
   const row = await dbGet(
     `SELECT id FROM dispatch_logs
-     WHERE LOWER(recipient_email) = ? AND status IN ('sent', 'simulated')
+     WHERE LOWER(recipient_email) = ? AND status = 'sent'
      LIMIT 1`,
     normalized
   );

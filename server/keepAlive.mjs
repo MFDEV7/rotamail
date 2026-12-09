@@ -150,7 +150,7 @@ export async function reloadKeepAliveTimer() {
 
   const settings = await getSettings();
   const enabled = Boolean(settings.keepalive_enabled);
-  const mins = Math.max(1, Math.min(60, Number(settings.keepalive_interval_minutes) || 10));
+  const mins = Math.max(1, Math.min(1440, Number(settings.keepalive_interval_minutes) || 10));
   const targetUrl = resolvePingUrl(settings.keepalive_url);
 
   keepAliveRuntime.active = enabled;
@@ -186,7 +186,7 @@ export async function getKeepAliveOverview() {
       keepalive_url: String(settings.keepalive_url || ''),
       keepalive_interval_minutes: Math.max(
         1,
-        Math.min(60, Number(settings.keepalive_interval_minutes) || 10)
+        Math.min(1440, Number(settings.keepalive_interval_minutes) || 10)
       ),
       keepalive_run_scheduler: Boolean(settings.keepalive_run_scheduler),
     },

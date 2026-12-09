@@ -126,13 +126,13 @@ export async function sendTestEmail({ toEmail, campaignId = null }) {
     const camp = await dbGet('SELECT * FROM campaigns WHERE id = ?', campaignId);
     if (camp) {
       const vars = {
-        company_name: 'Örnek Lojistik A.Ş.',
-        city: 'İstanbul',
+        company_name: camp.company_name || 'Alıcı Firma',
+        city: (camp.cities || 'İstanbul').split(',')[0]?.trim() || 'İstanbul',
         sector: camp.sector,
-        sender_name: camp.company_name || settings.from_name,
-        website: 'https://orneklojistik.com.tr',
+        sender_name: camp.company_name || settings.from_name || settings.smtp_user,
+        website: '',
       };
-      subject = `[TEST] ${renderTemplate(camp.subject, vars)}`;
+      subject = renderTemplate(camp.subject, vars);
       body = renderTemplate(camp.body_text, vars);
     }
   }
@@ -163,7 +163,7 @@ export async function sendTestEmail({ toEmail, campaignId = null }) {
   };
 }
 
-export async function dispatchEmailToLead({ campaign, lead, forceMode = null }) {
+export async function dispatchEmailToLead({ campaign, lead }) {
   const settings = await getSettings();
   const now = new Date().toISOString();
   const recipientEmail = String(lead.email || '').trim().toLowerCase();
@@ -174,15 +174,14 @@ export async function dispatchEmailToLead({ campaign, lead, forceMode = null }) 
       `INSERT INTO dispatch_logs (
         campaign_id, campaign_name, lead_id, company_name, recipient_email,
         subject, body_preview, status, mode, error_message, sent_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'skipped', ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'skipped', 'live', ?, ?)`,
       campaign.id,
       campaign.name,
       lead.id,
       lead.company_name,
       recipientEmail,
       campaign.subject,
-      'Kara listede / abonelikten çıkmış olduğu için atlandı.',
-      settings.dry_run ? 'dry_run' : 'live',
+      'Kara listede olduğu için atlandı.',
       'Kara listede',
       now
     );
@@ -202,7 +201,7 @@ export async function dispatchEmailToLead({ campaign, lead, forceMode = null }) 
     company_name: lead.company_name,
     city: lead.city || (campaign.cities || '').split(',')[0]?.trim() || '',
     sector: lead.sector || campaign.sector,
-    sender_name: campaign.company_name || settings.from_name,
+    sender_name: campaign.company_name || settings.from_name || settings.smtp_user,
     website: lead.website || '',
   };
 
@@ -210,42 +209,9 @@ export async function dispatchEmailToLead({ campaign, lead, forceMode = null }) 
   const renderedBody = renderTemplate(campaign.body_text, vars);
   const { plain, html } = buildEmailBodies(renderedBody, settings);
 
-  const isDryRun = forceMode ? forceMode === 'dry_run' : Boolean(settings.dry_run);
-
-  if (isDryRun) {
-    const fakeId = `<sim-${Date.now()}-${lead.id}@rotamail.local>`;
-    await dbRun(
-      `UPDATE leads SET status = 'sent', sent_at = ?, error_message = NULL WHERE id = ?`,
-      now,
-      lead.id
-    );
-    await dbRun(
-      `UPDATE campaigns SET last_sent_at = ?, updated_at = ? WHERE id = ?`,
-      now,
-      now,
-      campaign.id
-    );
-    await dbRun(
-      `INSERT INTO dispatch_logs (
-        campaign_id, campaign_name, lead_id, company_name, recipient_email,
-        subject, body_preview, status, mode, message_id, sent_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'simulated', 'dry_run', ?, ?)`,
-      campaign.id,
-      campaign.name,
-      lead.id,
-      lead.company_name,
-      recipientEmail,
-      renderedSubject,
-      plain.slice(0, 1200),
-      fakeId,
-      now
-    );
-    return { status: 'simulated', mode: 'dry_run', messageId: fakeId };
-  }
-
   try {
     if (!settings.smtp_host || !settings.smtp_user || !settings.smtp_pass) {
-      throw new Error('Canlı gönderim için SMTP ayarları eksik. Ayarlar sekmesinden doldurun.');
+      throw new Error('Gönderim için önce Ayarlar → SMTP sekmesinden e-posta hesabını bağla.');
     }
 
     const transporter = createTransporter(settings);

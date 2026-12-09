@@ -61,6 +61,19 @@ export interface SecurityLog {
   created_at: string;
 }
 
+export interface CountryItem {
+  code: string;
+  name: string;
+  region: string;
+  lang: string;
+}
+
+export interface CountryGroup {
+  id: string;
+  label: string;
+  codes: string[];
+}
+
 export interface Campaign {
   id: number;
   name: string;
@@ -68,6 +81,7 @@ export interface Campaign {
   sector: string;
   keywords: string;
   cities: string;
+  countries?: string;
   subject: string;
   body_text: string;
   status: 'active' | 'paused' | 'completed';
@@ -100,6 +114,7 @@ export interface Lead {
   website: string;
   phone: string;
   city: string;
+  country?: string;
   sector: string;
   source: string;
   mx_verified: number;
@@ -171,7 +186,6 @@ export interface DashboardData {
     activeCampaigns: number;
     totalCampaigns: number;
   };
-  mode: 'dry_run' | 'live';
   smtpConfigured: boolean;
   schedulerEnabled: boolean;
   schedulerState: {
@@ -184,8 +198,6 @@ export interface DashboardData {
     date: string;
     label: string;
     sent: number;
-    live: number;
-    simulated: number;
     failed: number;
   }>;
   monthlySeries: Array<{
@@ -306,10 +318,16 @@ export const api = {
     request<{ ok: boolean }>(`/api/campaigns/${id}`, { method: 'DELETE' }),
 
   // Leads
-  getLeads: (params?: { campaignId?: string | number; status?: string; search?: string }) => {
+  getLeads: (params?: {
+    campaignId?: string | number;
+    status?: string;
+    country?: string;
+    search?: string;
+  }) => {
     const qs = new URLSearchParams();
     if (params?.campaignId) qs.set('campaignId', String(params.campaignId));
     if (params?.status) qs.set('status', params.status);
+    if (params?.country) qs.set('country', params.country);
     if (params?.search) qs.set('search', params.search);
     const q = qs.toString();
     return request<Lead[]>(`/api/leads${q ? `?${q}` : ''}`);
@@ -334,10 +352,13 @@ export const api = {
     request<{ ok: boolean }>(`/api/leads/${id}/unsubscribe`, { method: 'POST' }),
 
   // Discovery
+  getDiscoveryCountries: () =>
+    request<{ countries: CountryItem[]; groups: CountryGroup[] }>('/api/discovery/countries'),
   startDiscovery: (body: {
     campaignId: number;
     keywords: string;
     cities: string;
+    countries: string[];
     maxLeads: number;
   }) =>
     request<{ started?: boolean; alreadyRunning?: boolean; state: DiscoveryProgress }>(

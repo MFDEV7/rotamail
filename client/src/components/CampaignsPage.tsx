@@ -31,10 +31,10 @@ function previewRender(
   camp: { cities?: string; sector?: string; company_name?: string }
 ) {
   const vars: Record<string, string> = {
-    firma_adi: 'Marmara Ekspres Lojistik A.Ş.',
-    sehir: (camp.cities || 'İstanbul').split(',')[0]?.trim() || 'İstanbul',
-    sektor: camp.sector || 'Lojistik',
-    gonderen_adi: camp.company_name || 'Rota Lojistik A.Ş.',
+    firma_adi: '[Alıcı Firma Adı]',
+    sehir: (camp.cities || '').split(',')[0]?.trim() || '[Şehir]',
+    sektor: camp.sector || '[Sektör]',
+    gonderen_adi: camp.company_name || '[Senin Firman]',
     tarih: new Date().toLocaleDateString('tr-TR', {
       day: '2-digit',
       month: 'long',
@@ -408,13 +408,13 @@ export function CampaignsPage({
                 <div className="flex gap-2">
                   <span className="text-muted w-16 shrink-0">Kimden:</span>
                   <span className="font-medium text-ink">
-                    {form.company_name || 'Rota Lojistik A.Ş.'}
+                    {form.company_name || '[Gönderen Firma]'}
                   </span>
                 </div>
                 <div className="flex gap-2">
                   <span className="text-muted w-16 shrink-0">Kime:</span>
                   <span className="font-mono text-[12px] text-muted">
-                    operasyon@marmaraekspres.com.tr
+                    alici@firma-domain.com
                   </span>
                 </div>
                 <div className="flex gap-2">

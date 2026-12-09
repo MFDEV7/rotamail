@@ -22,7 +22,7 @@ interface SidebarProps {
   onSelect: (tab: NavTab) => void;
   dark: boolean;
   onToggleDark: () => void;
-  mode: 'dry_run' | 'live';
+  smtpConfigured: boolean;
   schedulerEnabled: boolean;
   pendingCount: number;
   authEnabled?: boolean;
@@ -49,7 +49,7 @@ export function Sidebar({
   onSelect,
   dark,
   onToggleDark,
-  mode,
+  smtpConfigured,
   schedulerEnabled,
   pendingCount,
   authEnabled,
@@ -83,11 +83,11 @@ export function Sidebar({
             <div className="flex items-center gap-1.5 mt-0.5">
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  mode === 'live' ? 'bg-success' : 'bg-warning'
+                  smtpConfigured ? 'bg-success' : 'bg-warning'
                 }`}
               />
               <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-muted">
-                {mode === 'live' ? 'CANLI SMTP' : 'TEST MODU'}
+                {smtpConfigured ? 'SMTP HAZIR' : 'SMTP BEKLİYOR'}
               </span>
             </div>
           </div>
@@ -198,26 +198,26 @@ export function Sidebar({
 
           <div className="p-3 rounded-[8px] bg-surface-subtle border border-border">
             <div className="flex items-center justify-between mb-1.5">
-              <span className="kicker">Gönderim Modu</span>
+              <span className="kicker">SMTP Durumu</span>
               <span
                 className={`inline-flex items-center gap-1.5 text-[11px] font-mono font-medium px-2 py-0.5 rounded-full ${
-                  mode === 'live'
+                  smtpConfigured
                     ? 'bg-success-soft text-success'
                     : 'bg-warning-soft text-warning'
                 }`}
               >
                 <span
                   className={`w-1.5 h-1.5 rounded-full ${
-                    mode === 'live' ? 'bg-success' : 'bg-warning'
+                    smtpConfigured ? 'bg-success' : 'bg-warning'
                   }`}
                 />
-                {mode === 'live' ? 'CANLI SMTP' : 'TEST MODU'}
+                {smtpConfigured ? 'BAĞLI' : 'BEKLİYOR'}
               </span>
             </div>
             <p className="text-[12px] text-muted leading-snug">
-              {mode === 'live'
-                ? 'Gerçek e-postalar SMTP üzerinden iletiliyor.'
-                : 'Simülasyon aktif: gerçek mail gitmez, paneli güvenle test edersin.'}
+              {smtpConfigured
+                ? 'Kurumsal e-posta sunucun gönderime hazır.'
+                : 'Gönderime başlamak için Ayarlar → SMTP bilgilerini gir.'}
             </p>
           </div>
 
