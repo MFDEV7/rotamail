@@ -26,6 +26,11 @@ let tursoClient = null;
 let localDb = null;
 
 if (IS_TURSO) {
+  if (!process.env.ENCRYPTION_KEY || !process.env.JWT_ACCESS_SECRET || !process.env.JWT_REFRESH_SECRET) {
+    console.warn(
+      '[RotaMail Uyarı] Turso bulut modunda ENCRYPTION_KEY / JWT_ACCESS_SECRET / JWT_REFRESH_SECRET ortam değişkenleri eksik; geçici disk sıfırlanırsa kayıtlı SMTP şifresi yeniden girilmek zorunda kalabilir.'
+    );
+  }
   tursoClient = createClient({
     url: TURSO_URL,
     authToken: TURSO_TOKEN || undefined,

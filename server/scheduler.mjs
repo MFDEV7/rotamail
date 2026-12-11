@@ -17,7 +17,10 @@ export const schedulerState = {
 function parseHHMM(hhmm, fallbackMinutes) {
   const match = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || '').trim());
   if (!match) return fallbackMinutes;
-  return Number(match[1]) * 60 + Number(match[2]);
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  if (h < 0 || h > 23 || m < 0 || m > 59) return fallbackMinutes;
+  return h * 60 + m;
 }
 
 function getIstanbulNowMinutes(now = new Date()) {
@@ -123,7 +126,7 @@ export async function runSchedulerTick() {
       if (campaign) {
         const res = await dispatchEmailToLead({ campaign, lead: dueLead });
         trackDispatchOutcome(res);
-        schedulerState.lastSentAt = now.toISOString();
+        if (res.status === 'sent') schedulerState.lastSentAt = now.toISOString();
         schedulerState.lastAction = `Tarih planlı gönderim: ${dueLead.company_name} (${res.status})`;
         return { ok: true, action: 'lead_scheduled_send', result: res };
       }
@@ -192,7 +195,7 @@ export async function runSchedulerTick() {
         done ? 'completed' : 'running',
         dueSlot.id
       );
-      schedulerState.lastSentAt = now.toISOString();
+      if (res.status === 'sent') schedulerState.lastSentAt = now.toISOString();
       schedulerState.lastAction = `Takvim oturumu #${dueSlot.id}: ${nextLead.company_name} (${newCount}/${dueSlot.batch_size})`;
       return { ok: true, action: 'slot_send', result: res };
     }
@@ -268,7 +271,7 @@ export async function runSchedulerTick() {
       if (nextLead) {
         const res = await dispatchEmailToLead({ campaign, lead: nextLead });
         trackDispatchOutcome(res);
-        schedulerState.lastSentAt = now.toISOString();
+        if (res.status === 'sent') schedulerState.lastSentAt = now.toISOString();
         schedulerState.lastAction = `${campaign.name} → ${nextLead.company_name} (${res.status})`;
         return { ok: true, action: 'interval_send', result: res };
       }

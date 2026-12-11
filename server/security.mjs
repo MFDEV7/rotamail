@@ -10,26 +10,41 @@ let cachedSecrets = null;
 function loadOrCreateSecrets(dataDir) {
   if (cachedSecrets) return cachedSecrets;
 
+  const envAccess = String(process.env.JWT_ACCESS_SECRET || '').trim();
+  const envRefresh = String(process.env.JWT_REFRESH_SECRET || '').trim();
+  const envEnc = String(process.env.ENCRYPTION_KEY || '').trim();
+
+  // When all 3 secrets come from environment variables (e.g. Render Blueprint), never touch disk
+  if (envAccess && envRefresh && envEnc) {
+    cachedSecrets = {
+      jwtAccessSecret: envAccess,
+      jwtRefreshSecret: envRefresh,
+      encryptionKey: crypto.createHash('sha256').update(envEnc).digest(),
+    };
+    return cachedSecrets;
+  }
+
   const secretsPath = path.join(dataDir, '.secrets.json');
   let fileSecrets = {};
   if (fs.existsSync(secretsPath)) {
     try {
-      fileSecrets = JSON.parse(fs.readFileSync(secretsPath, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(secretsPath, 'utf8'));
+      if (parsed && typeof parsed === 'object') fileSecrets = parsed;
     } catch {
       fileSecrets = {};
     }
   }
 
   let dirty = false;
-  if (!fileSecrets.jwtAccessSecret) {
+  if (!envAccess && !fileSecrets.jwtAccessSecret) {
     fileSecrets.jwtAccessSecret = crypto.randomBytes(48).toString('hex');
     dirty = true;
   }
-  if (!fileSecrets.jwtRefreshSecret) {
+  if (!envRefresh && !fileSecrets.jwtRefreshSecret) {
     fileSecrets.jwtRefreshSecret = crypto.randomBytes(48).toString('hex');
     dirty = true;
   }
-  if (!fileSecrets.encryptionKeyHex) {
+  if (!envEnc && !fileSecrets.encryptionKeyHex) {
     fileSecrets.encryptionKeyHex = crypto.randomBytes(32).toString('hex');
     dirty = true;
   }
@@ -39,12 +54,17 @@ function loadOrCreateSecrets(dataDir) {
     fs.writeFileSync(secretsPath, JSON.stringify(fileSecrets, null, 2), { mode: 0o600 });
   }
 
+  const rawEncHex = String(fileSecrets.encryptionKeyHex || '').trim();
+  const encryptionKey = envEnc
+    ? crypto.createHash('sha256').update(envEnc).digest()
+    : /^[0-9a-f]{64}$/i.test(rawEncHex)
+    ? Buffer.from(rawEncHex, 'hex')
+    : crypto.createHash('sha256').update(rawEncHex || 'rotamail-fallback').digest();
+
   cachedSecrets = {
-    jwtAccessSecret: process.env.JWT_ACCESS_SECRET || fileSecrets.jwtAccessSecret,
-    jwtRefreshSecret: process.env.JWT_REFRESH_SECRET || fileSecrets.jwtRefreshSecret,
-    encryptionKey: process.env.ENCRYPTION_KEY
-      ? crypto.createHash('sha256').update(process.env.ENCRYPTION_KEY).digest()
-      : Buffer.from(fileSecrets.encryptionKeyHex, 'hex'),
+    jwtAccessSecret: envAccess || fileSecrets.jwtAccessSecret,
+    jwtRefreshSecret: envRefresh || fileSecrets.jwtRefreshSecret,
+    encryptionKey,
   };
   return cachedSecrets;
 }
@@ -111,7 +131,11 @@ export function decryptSecret(stored, dataDir) {
     const decipher = crypto.createDecipheriv('aes-256-gcm', encryptionKey, iv);
     decipher.setAuthTag(tag);
     return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
-  } catch {
+  } catch (err) {
+    console.warn(
+      '[RotaMail Security] Şifreli gizli anahtar çözülemedi (ENCRYPTION_KEY değişmiş veya geçici disk sıfırlanmış olabilir):',
+      err instanceof Error ? err.message : String(err)
+    );
     return '';
   }
 }

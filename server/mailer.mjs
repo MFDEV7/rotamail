@@ -30,15 +30,15 @@ export const SMTP_PRESETS = {
 };
 
 export function renderTemplate(template, vars) {
-  let out = String(template || '');
+  const out = String(template || '');
   const countryMeta = vars.country ? COUNTRY_BY_CODE.get(String(vars.country).toUpperCase()) : null;
   const replacements = {
-    firma_adi: vars.company_name || 'Değerli İş Ortağımız',
-    sehir: vars.city || 'bölgeniz',
-    ulke: countryMeta?.name || vars.country || '',
-    sektor: vars.sector || 'sektörünüz',
-    gonderen_adi: vars.sender_name || 'Ekibimiz',
-    website: vars.website || '',
+    firma_adi: String(vars.company_name || 'Değerli İş Ortağımız'),
+    sehir: String(vars.city || 'bölgeniz'),
+    ulke: String(countryMeta?.name || vars.country || ''),
+    sektor: String(vars.sector || 'sektörünüz'),
+    gonderen_adi: String(vars.sender_name || 'Ekibimiz'),
+    website: String(vars.website || ''),
     tarih: new Date().toLocaleDateString('tr-TR', {
       timeZone: 'Europe/Istanbul',
       day: '2-digit',
@@ -47,11 +47,20 @@ export function renderTemplate(template, vars) {
     }),
   };
 
-  for (const [key, val] of Object.entries(replacements)) {
-    const regex = new RegExp(`\\{\\{\\s*${key}\\s*\\}\\}`, 'gi');
-    out = out.replace(regex, val);
-  }
-  return out;
+  // Single-pass callback prevents JS $&/$' replacement corruption AND second-order {{token}} injection
+  return out.replace(/\{\{\s*([a-z_]+)\s*\}\}/gi, (match, rawKey) => {
+    const key = String(rawKey).toLowerCase();
+    return Object.prototype.hasOwnProperty.call(replacements, key) ? replacements[key] : match;
+  });
+}
+
+function sanitizeHeaderValue(val) {
+  return String(val || '').replace(/[\r\n]+/g, ' ').trim();
+}
+
+function isSingleEmailAddress(val) {
+  const s = String(val || '').trim();
+  return /^[^\s@,;<>"'\r\n]+@[^\s@,;<>"'\r\n]+\.[^\s@,;<>"'\r\n]{2,}$/.test(s);
 }
 
 function escapeHtml(str) {
@@ -109,8 +118,8 @@ function createTransporter(cfg) {
 const inFlightDispatches = new Set();
 
 function buildFromAddress(settings) {
-  const fromEmail = String(settings.from_email || settings.smtp_user || '').trim();
-  const cleanName = String(settings.from_name || '').replace(/[\r\n]+/g, ' ').trim();
+  const fromEmail = sanitizeHeaderValue(settings.from_email || settings.smtp_user);
+  const cleanName = sanitizeHeaderValue(settings.from_name);
   return cleanName ? { name: cleanName, address: fromEmail } : fromEmail;
 }
 
@@ -134,8 +143,9 @@ export async function verifySmtpConnection(override = null) {
 
 export async function sendTestEmail({ toEmail, campaignId = null }) {
   const settings = await getSettings();
-  if (!toEmail || !toEmail.includes('@')) {
-    throw new Error('Geçerli bir test e-posta adresi girin.');
+  const cleanTo = sanitizeHeaderValue(toEmail);
+  if (!isSingleEmailAddress(cleanTo)) {
+    throw new Error('Geçerli tek bir test e-posta adresi girin.');
   }
 
   let subject = 'RotaMail SMTP Test E-postası';
@@ -153,7 +163,7 @@ export async function sendTestEmail({ toEmail, campaignId = null }) {
         sender_name: camp.company_name || settings.from_name || settings.smtp_user,
         website: '',
       };
-      subject = renderTemplate(camp.subject, vars);
+      subject = sanitizeHeaderValue(renderTemplate(camp.subject, vars));
       body = renderTemplate(camp.body_text, vars);
     }
   }
@@ -165,13 +175,14 @@ export async function sendTestEmail({ toEmail, campaignId = null }) {
   }
 
   const transporter = createTransporter(settings);
-  const fromEmail = String(settings.from_email || settings.smtp_user).trim();
+  const fromEmail = sanitizeHeaderValue(settings.from_email || settings.smtp_user);
+  const replyTo = sanitizeHeaderValue(settings.reply_to || fromEmail);
 
   try {
     const info = await transporter.sendMail({
       from: buildFromAddress(settings),
-      to: toEmail.trim(),
-      replyTo: settings.reply_to || fromEmail,
+      to: cleanTo,
+      replyTo,
       subject,
       text: plain,
       html,
@@ -180,7 +191,7 @@ export async function sendTestEmail({ toEmail, campaignId = null }) {
     return {
       ok: true,
       messageId: info.messageId,
-      message: `Test e-postası ${toEmail} adresine başarıyla gönderildi.`,
+      message: `Test e-postası ${cleanTo} adresine başarıyla gönderildi.`,
     };
   } finally {
     transporter.close();
@@ -256,7 +267,7 @@ export async function dispatchEmailToLead({ campaign, lead }) {
       website: lead.website || '',
     };
 
-    const renderedSubject = renderTemplate(campaign.subject, vars);
+    const renderedSubject = sanitizeHeaderValue(renderTemplate(campaign.subject, vars));
     const renderedBody = renderTemplate(campaign.body_text, vars);
     const { plain, html } = buildEmailBodies(renderedBody, settings);
 
@@ -269,12 +280,13 @@ export async function dispatchEmailToLead({ campaign, lead }) {
       }
 
       transporter = createTransporter(settings);
-      const fromEmail = String(settings.from_email || settings.smtp_user).trim();
+      const fromEmail = sanitizeHeaderValue(settings.from_email || settings.smtp_user);
+      const replyTo = sanitizeHeaderValue(settings.reply_to || fromEmail);
 
       const info = await transporter.sendMail({
         from: buildFromAddress(settings),
         to: recipientEmail,
-        replyTo: settings.reply_to || fromEmail,
+        replyTo,
         subject: renderedSubject,
         text: plain,
         html,

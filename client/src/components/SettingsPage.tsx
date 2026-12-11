@@ -219,6 +219,7 @@ export function SettingsPage({
       const payload = buildSmtpPayload(settings);
       const saved = await api.saveSettings(payload);
       setSettings(saved.settings);
+      onRefresh();
       const res = await api.testSmtp(payload);
       onToast(res.message);
     } catch (err) {
@@ -234,6 +235,7 @@ export function SettingsPage({
     try {
       const saved = await api.saveSettings(buildSmtpPayload(settings));
       setSettings(saved.settings);
+      onRefresh();
       const res = await api.sendTestEmail(testRecipient, campaigns[0]?.id || null);
       onToast(res.message);
     } catch (err) {
@@ -251,7 +253,7 @@ export function SettingsPage({
       setCurrentPw('');
       setNewPw('');
       onToast(res.message);
-      loadAll();
+      loadAll().catch(() => {});
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Şifre değiştirilemedi', 'err');
     } finally {
@@ -282,7 +284,7 @@ export function SettingsPage({
       await api.addSuppression(newSuppressEmail.trim(), 'Manuel eklendi');
       setNewSuppressEmail('');
       onToast('E-posta kara listeye eklendi.');
-      loadAll();
+      loadAll().catch(() => {});
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Eklenemedi', 'err');
     }

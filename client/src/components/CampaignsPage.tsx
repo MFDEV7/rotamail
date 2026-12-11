@@ -43,11 +43,11 @@ function previewRender(
       year: 'numeric',
     }),
   };
-  let out = String(text || '');
-  for (const [k, v] of Object.entries(vars)) {
-    out = out.replace(new RegExp(`\\{\\{\\s*${k}\\s*\\}\\}`, 'gi'), v);
-  }
-  return out;
+  const out = String(text || '');
+  return out.replace(/\{\{\s*([a-z_]+)\s*\}\}/gi, (match, rawKey) => {
+    const key = String(rawKey).toLowerCase();
+    return Object.prototype.hasOwnProperty.call(vars, key) ? vars[key] : match;
+  });
 }
 
 export function CampaignsPage({

@@ -432,7 +432,7 @@ async function fetchTextWithTimeout(url, timeoutMs = 5500, maxBytes = 450_000, h
         ...headers,
       },
     });
-    const contentType = res.headers.get('content-type') || '';
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
     if (!res.ok || (!contentType.includes('text/html') && !contentType.includes('text/plain') && !contentType.includes('xhtml'))) {
       res.body?.cancel?.().catch(() => {});
       return { ok: res.ok, status: res.status, contentType, text: '' };
@@ -491,7 +491,12 @@ export async function extractContactFromWebsite(websiteUrl, lang = 'en', maxEmai
   // 1. Scan homepage
   try {
     const res = await fetchTextWithTimeout(normalized, 5500, 450_000);
-    if (res.ok && (res.contentType.includes('text/html') || res.contentType.includes('text/plain'))) {
+    if (
+      res.ok &&
+      (res.contentType.includes('text/html') ||
+        res.contentType.includes('text/plain') ||
+        res.contentType.includes('xhtml'))
+    ) {
       const html = res.text;
       const extracted = extractContactsFromHtml(html);
       for (const e of extracted.emails) allEmails.add(e);
@@ -562,7 +567,12 @@ export async function extractContactFromWebsite(websiteUrl, lang = 'en', maxEmai
       if (allEmails.size >= maxEmails) break;
       try {
         const res = await fetchTextWithTimeout(contactUrl, 4500, 320_000);
-        if (res.ok && (res.contentType.includes('text/html') || res.contentType.includes('text/plain'))) {
+        if (
+          res.ok &&
+          (res.contentType.includes('text/html') ||
+            res.contentType.includes('text/plain') ||
+            res.contentType.includes('xhtml'))
+        ) {
           const extracted = extractContactsFromHtml(res.text);
           for (const e of extracted.emails) allEmails.add(e);
           if (!foundPhone && extracted.phone) foundPhone = extracted.phone;
@@ -751,19 +761,32 @@ async function postOverpass(query) {
   }
 }
 
+function extractOsmEmails(raw) {
+  if (!raw) return [];
+  return Array.from(
+    new Set(
+      String(raw)
+        .split(/[;,\s]+/)
+        .map((part) => normalizeBusinessEmail(part))
+        .filter(Boolean)
+    )
+  );
+}
+
 function mapOverpassElements(elements, fallbackCity, countryCode, lang) {
   return elements
     .map((el) => {
       const tags = el.tags || {};
       const name = tags.name || tags['name:en'] || tags['name:tr'] || tags.operator || '';
       const website = normalizeWebsite(tags.website || tags['contact:website'] || tags.url || '');
-      const directEmail = (tags.email || tags['contact:email'] || '').trim().toLowerCase();
+      const directEmails = extractOsmEmails(tags.email || tags['contact:email'] || '');
       const phone = tags.phone || tags['contact:phone'] || '';
-      if (!name || (!website && !directEmail)) return null;
+      if (!name || (!website && directEmails.length === 0)) return null;
       return {
         company_name: name.trim(),
         website,
-        directEmail: normalizeBusinessEmail(directEmail) || '',
+        directEmail: directEmails[0] || '',
+        directEmails,
         phone: phone.trim(),
         city: tags['addr:city'] || fallbackCity || '',
         country: countryCode,
@@ -822,7 +845,7 @@ async function queryNominatimGlobal({ keyword, city, countryCode }) {
         const extra = item.extratags || {};
         const name = item.name || (item.display_name || '').split(',')[0] || '';
         const website = normalizeWebsite(extra.website || extra['contact:website'] || extra.url || '');
-        const directEmail = (extra.email || extra['contact:email'] || '').trim().toLowerCase();
+        const directEmails = extractOsmEmails(extra.email || extra['contact:email'] || '');
         const phone = extra.phone || extra['contact:phone'] || '';
         const foundCity =
           item.address?.city ||
@@ -831,11 +854,12 @@ async function queryNominatimGlobal({ keyword, city, countryCode }) {
           item.address?.state ||
           city ||
           '';
-        if (!name || (!website && !directEmail)) return null;
+        if (!name || (!website && directEmails.length === 0)) return null;
         return {
           company_name: name.trim(),
           website,
-          directEmail: normalizeBusinessEmail(directEmail) || '',
+          directEmail: directEmails[0] || '',
+          directEmails,
           phone: phone.trim(),
           city: foundCity,
           country: countryCode,
@@ -1355,7 +1379,11 @@ async function executeDiscovery({
         if (!current) break;
 
         try {
-          let foundEmails = current.directEmail ? [current.directEmail] : [];
+          let foundEmails = Array.isArray(current.directEmails) && current.directEmails.length > 0
+            ? [...current.directEmails]
+            : current.directEmail
+            ? [current.directEmail]
+            : [];
           let phone = current.phone || '';
           let source = current.source;
 

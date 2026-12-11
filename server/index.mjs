@@ -133,6 +133,14 @@ function sanitizeHttpUrl(raw) {
   }
 }
 
+function isValidHHMM(val) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(val || '').trim());
+  if (!m) return false;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  return h >= 0 && h <= 23 && min >= 0 && min <= 59;
+}
+
 // Quote-aware CSV line parser supporting ; , | and tab delimiters without splitting inside quotes
 function parseCsvLine(line) {
   const str = String(line || '');
@@ -157,7 +165,6 @@ function parseCsvLine(line) {
     if (count > bestCount) {
       bestCount = count;
       chosen = delim;
-      if (delim === ';' || delim === '\t' || delim === '|') break;
     }
   }
   if (bestCount === 0) return [str.trim().replace(/^"|"$/g, '')];
@@ -282,7 +289,7 @@ async function issueSessionTokens(user, req, res) {
   await dbRun(`DELETE FROM refresh_tokens WHERE datetime(expires_at) < datetime('now')`);
 
   setAuthCookies(res, req, accessToken, refreshToken);
-  return { accessToken, refreshToken };
+  return { jti, accessToken, refreshToken };
 }
 
 async function getAuthenticatedUserFromRequest(req) {
@@ -404,6 +411,7 @@ async function tryRotateRefreshToken(req, res) {
       }
 
       const tokens = await issueSessionTokens(user, req, res);
+      entry.newJti = tokens.jti;
       entry.rotatedAt = Date.now();
       resolveRotation({ user, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken });
       return user;
@@ -636,7 +644,10 @@ app.post('/api/auth/logout', async (req, res) => {
     try {
       const payload = verifyRefreshToken(refreshToken, DATA_DIR);
       const jti = String(payload.jti);
-      recentRotations.delete(jti);
+      // Evict both direct jti AND any parent rotation entry that minted this jti (prevents 10s replay resurrection!)
+      for (const [k, v] of recentRotations.entries()) {
+        if (k === jti || v.newJti === jti) recentRotations.delete(k);
+      }
       await dbRun('UPDATE refresh_tokens SET revoked = 1 WHERE jti = ?', jti);
     } catch {
       // ignore
@@ -949,6 +960,11 @@ app.post('/api/campaigns', async (req, res) => {
   ) {
     return res.status(400).json({ error: 'Başlangıç tarihi bitiş tarihinden sonra olamaz.' });
   }
+  const sendWindowStart = String(b.send_window_start || '09:00').trim();
+  const sendWindowEnd = String(b.send_window_end || '18:00').trim();
+  if (!isValidHHMM(sendWindowStart) || !isValidHHMM(sendWindowEnd)) {
+    return res.status(400).json({ error: 'Mesai saatleri geçerli HH:MM (00:00–23:59) biçiminde olmalıdır.' });
+  }
   const now = new Date().toISOString();
   const result = await dbRun(
     `INSERT INTO campaigns (
@@ -970,8 +986,8 @@ app.post('/api/campaigns', async (req, res) => {
     ['interval', 'dates', 'both'].includes(b.schedule_mode) ? b.schedule_mode : 'interval',
     Math.max(1, Number(b.interval_minutes) || 15),
     Math.max(1, Number(b.daily_limit) || 40),
-    String(b.send_window_start || '09:00'),
-    String(b.send_window_end || '18:00'),
+    sendWindowStart,
+    sendWindowEnd,
     startDateParsed.value,
     endDateParsed.value,
     b.single_send_only === false || b.single_send_only === 0 ? 0 : 1,
@@ -1034,6 +1050,14 @@ app.put('/api/campaigns/:id', async (req, res) => {
         : existing.schedule_mode
       : existing.schedule_mode;
 
+  const nextStartWindow =
+    b.send_window_start !== undefined ? String(b.send_window_start || '').trim() : existing.send_window_start;
+  const nextEndWindow =
+    b.send_window_end !== undefined ? String(b.send_window_end || '').trim() : existing.send_window_end;
+  if (!isValidHHMM(nextStartWindow) || !isValidHHMM(nextEndWindow)) {
+    return res.status(400).json({ error: 'Mesai saatleri geçerli HH:MM (00:00–23:59) biçiminde olmalıdır.' });
+  }
+
   const now = new Date().toISOString();
   await dbRun(
     `UPDATE campaigns SET
@@ -1062,12 +1086,8 @@ app.put('/api/campaigns/:id', async (req, res) => {
     b.daily_limit !== undefined
       ? Math.max(1, Number(b.daily_limit) || 40)
       : existing.daily_limit,
-    b.send_window_start !== undefined
-      ? String(b.send_window_start || '09:00')
-      : existing.send_window_start,
-    b.send_window_end !== undefined
-      ? String(b.send_window_end || '18:00')
-      : existing.send_window_end,
+    nextStartWindow,
+    nextEndWindow,
     startDateParsed.provided ? startDateParsed.value : existing.start_date,
     endDateParsed.provided ? endDateParsed.value : existing.end_date,
     b.single_send_only !== undefined
@@ -1320,39 +1340,95 @@ app.post('/api/leads/import-csv', async (req, res) => {
     ...existingRows.map((r) => String(r.email || '').toLowerCase()),
   ]);
 
+  // Detect optional header row (including RotaMail's own export.csv format!)
+  let headerMap = null;
+  let dataLines = lines;
+  if (lines.length > 0) {
+    const firstCols = parseCsvLine(lines[0].replace(/^\uFEFF/, '')).map((h) =>
+      h.toLowerCase().replace(/[^a-z0-9çğıöşü]/g, '')
+    );
+    const hasEmailHeader = firstCols.some((h) => h === 'eposta' || h === 'email' || h === 'mail');
+    const hasMetaHeader = firstCols.some((h) =>
+      ['firma', 'firmaadi', 'company', 'companyname', 'telefon', 'phone', 'ulke', 'ülke', 'country', 'sehir', 'şehir', 'city', 'website'].includes(h)
+    );
+    if (hasEmailHeader && hasMetaHeader) {
+      const idxOf = (aliases) => firstCols.findIndex((h) => aliases.includes(h));
+      headerMap = {
+        company: idxOf(['firma', 'firmaadi', 'company', 'companyname', 'sirket']),
+        email: idxOf(['eposta', 'email', 'mail']),
+        phone: idxOf(['telefon', 'phone', 'tel']),
+        website: idxOf(['website', 'web', 'url', 'site']),
+        country: idxOf(['ulke', 'ülke', 'country']),
+        city: idxOf(['sehir', 'şehir', 'city']),
+        sector: idxOf(['sektor', 'sektör', 'sector']),
+      };
+      dataLines = lines.slice(1);
+    }
+  }
+
+  const unescapeCsvFormula = (v) => String(v || '').replace(/^'(?=[=+\-@])/, '').trim();
+
   let added = 0;
   let skipped = 0;
   const now = new Date().toISOString();
 
-  for (const line of lines) {
+  for (const line of dataLines) {
     const parts = parseCsvLine(line);
-    const emailPart = parts.find((p) => p.includes('@'));
-    const email = normalizeBusinessEmail(emailPart);
-    if (!email || blocked.has(email)) {
-      skipped++;
-      continue;
-    }
-    blocked.add(email);
+    let company = '';
+    let email = null;
+    let phone = '';
+    let city = '';
+    let country = 'TR';
+    let website = '';
+    let sector = '';
 
-    const otherParts = parts.filter((p) => p !== emailPart);
-    const company = otherParts[0] || email.split('@')[1].split('.')[0];
-    const city = otherParts[1] || '';
-    const countryCandidate = (otherParts[2] || '').toUpperCase();
-    const country = /^[A-Z]{2}$/.test(countryCandidate) ? normalizeCountryCodes(countryCandidate)[0] : 'TR';
-    const rawWebsite =
-      otherParts[3] || (otherParts[2] && !/^[A-Z]{2}$/.test(countryCandidate) ? otherParts[2] : '');
-    const website = sanitizeHttpUrl(rawWebsite);
+    if (headerMap) {
+      const rawEmail = headerMap.email >= 0 ? parts[headerMap.email] : parts.find((p) => p.includes('@'));
+      email = normalizeBusinessEmail(unescapeCsvFormula(rawEmail));
+      if (!email || blocked.has(email)) {
+        skipped++;
+        continue;
+      }
+      company =
+        (headerMap.company >= 0 ? unescapeCsvFormula(parts[headerMap.company]) : '') ||
+        email.split('@')[1].split('.')[0];
+      phone = headerMap.phone >= 0 ? unescapeCsvFormula(parts[headerMap.phone]) : '';
+      city = headerMap.city >= 0 ? unescapeCsvFormula(parts[headerMap.city]) : '';
+      const countryRaw = headerMap.country >= 0 ? unescapeCsvFormula(parts[headerMap.country]).toUpperCase() : '';
+      country = /^[A-Z]{2}$/.test(countryRaw) ? normalizeCountryCodes(countryRaw)[0] : 'TR';
+      website = headerMap.website >= 0 ? sanitizeHttpUrl(unescapeCsvFormula(parts[headerMap.website])) : '';
+      sector = headerMap.sector >= 0 ? unescapeCsvFormula(parts[headerMap.sector]) : '';
+    } else {
+      const emailPart = parts.find((p) => p.includes('@'));
+      email = normalizeBusinessEmail(unescapeCsvFormula(emailPart));
+      if (!email || blocked.has(email)) {
+        skipped++;
+        continue;
+      }
+      const otherParts = parts.filter((p) => p !== emailPart).map(unescapeCsvFormula);
+      company = otherParts[0] || email.split('@')[1].split('.')[0];
+      city = otherParts[1] || '';
+      const countryCandidate = (otherParts[2] || '').toUpperCase();
+      country = /^[A-Z]{2}$/.test(countryCandidate) ? normalizeCountryCodes(countryCandidate)[0] : 'TR';
+      const rawWebsite =
+        otherParts[3] || (otherParts[2] && !/^[A-Z]{2}$/.test(countryCandidate) ? otherParts[2] : '');
+      website = sanitizeHttpUrl(rawWebsite);
+    }
+
+    blocked.add(email);
 
     const r = await dbRun(
       `INSERT OR IGNORE INTO leads (
-        campaign_id, company_name, email, city, country, website, source, mx_verified, quality_score, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'csv', 0, 50, 'pending', ?)`,
+        campaign_id, company_name, email, phone, city, country, website, sector, source, mx_verified, quality_score, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'csv', 0, 50, 'pending', ?)`,
       cid,
       company,
       email,
+      phone,
       city,
       country,
       website,
+      sector,
       now
     );
     if (r.changes > 0) added++;
