@@ -1,5 +1,5 @@
 import { DB_DRIVER, IS_TURSO, dbAll, dbRun, getSettings } from './db.mjs';
-import { isSafePublicUrl } from './security.mjs';
+import { safeFetch } from './security.mjs';
 import { runSchedulerTick } from './scheduler.mjs';
 
 let pingTimer = null;
@@ -55,13 +55,7 @@ export async function executeKeepAlivePing(source = 'auto') {
     const settings = await getSettings();
     const targetUrl = resolvePingUrl(settings.keepalive_url);
 
-    // SSRF guard: allow own local /api/ping or verified public URLs only
-    if (!isOwnLocalPing(targetUrl)) {
-      const safe = await isSafePublicUrl(targetUrl);
-      if (!safe) {
-        throw new Error('Hedef ping URL güvenli kamuya açık bir adres değil.');
-      }
-    }
+    const ownLocal = isOwnLocalPing(targetUrl);
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 12000);
@@ -70,14 +64,17 @@ export async function executeKeepAlivePing(source = 'auto') {
     let errorMsg = '';
 
     try {
-      const res = await fetch(targetUrl, {
+      const res = await safeFetch(targetUrl, {
         method: 'GET',
         signal: controller.signal,
+        allowInitialLocal: ownLocal,
+        maxRedirects: 3,
         headers: {
           'User-Agent': 'RotaMail-KeepAlive/1.0',
           'X-RotaMail-Ping': source,
         },
       });
+      res.body?.cancel?.().catch(() => {});
       statusCode = res.status;
       ok = res.ok;
       if (!ok) {

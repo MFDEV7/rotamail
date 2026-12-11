@@ -278,6 +278,9 @@ export async function initDatabase() {
       await dbRun('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)', key, JSON.stringify(val));
     }
 
+    // Recover any leads left in 'sending' status after an unexpected process restart
+    await dbRun(`UPDATE leads SET status = 'pending' WHERE status = 'sending'`).catch(() => {});
+
     // If running on Render and keepalive_url is still empty, auto-populate it once
     if (renderAutoUrl) {
       const existingUrl = await dbGet(`SELECT value FROM settings WHERE key = 'keepalive_url'`);

@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import {
   api,
+  downloadAuthenticatedFile,
   type DashboardData,
   type DispatchLog,
   formatDateTimeTR,
@@ -145,14 +146,18 @@ export function OverviewPage({
           </h1>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <a
-            href="/api/logs/export.csv"
+          <button
+            type="button"
+            onClick={() =>
+              downloadAuthenticatedFile('/api/logs/export.csv', 'rotamail-rapor.csv').catch(
+                (err) => onToast(err instanceof Error ? err.message : 'Rapor indirilemedi', 'err')
+              )
+            }
             className="btn-secondary"
-            download="rotamail-rapor.csv"
           >
             <Download size={15} strokeWidth={1.8} />
             Raporu CSV İndir
-          </a>
+          </button>
           <button
             type="button"
             onClick={() => onNavigate('leads')}

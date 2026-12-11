@@ -14,7 +14,7 @@ interface CampaignsPageProps {
   campaigns: Campaign[];
   unsubscribeText: string;
   includeUnsubscribe: boolean;
-  onRefresh: () => void;
+  onRefresh: () => void | Promise<void>;
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
 }
 
@@ -60,6 +60,7 @@ export function CampaignsPage({
   const [selectedId, setSelectedId] = useState<number | 'new'>(campaigns[0]?.id || 'new');
   const [saving, setSaving] = useState(false);
   const hydratedKeyRef = useRef<string>('');
+  const pendingCreatedIdRef = useRef<number | null>(null);
 
   const [form, setForm] = useState({
     name: '',
@@ -94,28 +95,37 @@ export function CampaignsPage({
       return;
     }
 
-    const found = campaigns.find((c) => c.id === selectedId) || campaigns[0];
-    if (found) {
-      if (found.id !== selectedId) {
-        setSelectedId(found.id);
-        return;
+    const exact = campaigns.find((c) => c.id === selectedId);
+    if (!exact) {
+      // Wait for newly created campaign to arrive from onRefresh() instead of booting back to Campaign #1!
+      if (pendingCreatedIdRef.current === selectedId) return;
+      if (campaigns.length > 0) {
+        setSelectedId(campaigns[0].id);
+      } else {
+        setSelectedId('new');
       }
-      const key = `camp-${found.id}`;
-      if (hydratedKeyRef.current === key) return;
-      hydratedKeyRef.current = key;
-      setForm({
-        name: found.name || '',
-        company_name: found.company_name || '',
-        sector: found.sector || '',
-        keywords: found.keywords || '',
-        cities: found.cities || '',
-        subject: found.subject || '',
-        body_text: found.body_text || '',
-        single_send_only: Boolean(found.single_send_only),
-        auto_discover: Boolean(found.auto_discover),
-        auto_discover_interval_hours: found.auto_discover_interval_hours || 24,
-      });
+      return;
     }
+
+    if (pendingCreatedIdRef.current === exact.id) {
+      pendingCreatedIdRef.current = null;
+    }
+
+    const key = `camp-${exact.id}`;
+    if (hydratedKeyRef.current === key) return;
+    hydratedKeyRef.current = key;
+    setForm({
+      name: exact.name || '',
+      company_name: exact.company_name || '',
+      sector: exact.sector || '',
+      keywords: exact.keywords || '',
+      cities: exact.cities || '',
+      subject: exact.subject || '',
+      body_text: exact.body_text || '',
+      single_send_only: Boolean(exact.single_send_only),
+      auto_discover: Boolean(exact.auto_discover),
+      auto_discover_interval_hours: exact.auto_discover_interval_hours || 24,
+    });
   }, [selectedId, campaigns]);
 
   const insertToken = (token: string) => {
@@ -132,6 +142,8 @@ export function CampaignsPage({
           single_send_only: form.single_send_only ? 1 : 0,
           auto_discover: form.auto_discover ? 1 : 0,
         });
+        pendingCreatedIdRef.current = created.id;
+        hydratedKeyRef.current = `camp-${created.id}`;
         setSelectedId(created.id);
         onToast(`"${created.name}" kampanyası oluşturuldu.`);
       } else {
@@ -142,7 +154,7 @@ export function CampaignsPage({
         });
         onToast('Kampanya ve e-posta şablonu kaydedildi.');
       }
-      onRefresh();
+      await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Kaydetme hatası', 'err');
     } finally {

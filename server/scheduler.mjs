@@ -103,12 +103,13 @@ export async function runSchedulerTick() {
       return { ok: true, action: 'global_limit_reached' };
     }
 
-    // 1. Individually date-scheduled leads
+    // 1. Individually date-scheduled leads (only on active campaigns)
     const dueLead = await dbGet(
       `SELECT l.*
        FROM leads l
        JOIN campaigns c ON c.id = l.campaign_id
-       WHERE l.status IN ('pending', 'scheduled')
+       WHERE c.status = 'active'
+         AND l.status IN ('pending', 'scheduled')
          AND l.scheduled_for IS NOT NULL
          AND l.scheduled_for != ''
          AND datetime(l.scheduled_for) <= datetime(?)
@@ -128,67 +129,72 @@ export async function runSchedulerTick() {
       }
     }
 
-    // 2. Calendar scheduled_slots
-    const dueSlot = await dbGet(
-      `SELECT * FROM scheduled_slots
-       WHERE status IN ('pending', 'running')
-         AND datetime(run_at) <= datetime(?)
-       ORDER BY datetime(run_at) ASC
-       LIMIT 1`,
+    // 2. Calendar scheduled_slots (iterate all due slots so one slot's spacing never starves others!)
+    const dueSlots = await dbAll(
+      `SELECT s.*
+       FROM scheduled_slots s
+       JOIN campaigns c ON c.id = s.campaign_id
+       WHERE c.status = 'active'
+         AND s.status IN ('pending', 'running')
+         AND datetime(s.run_at) <= datetime(?)
+       ORDER BY datetime(s.run_at) ASC
+       LIMIT 25`,
       now.toISOString()
     );
 
-    if (dueSlot) {
+    for (const dueSlot of dueSlots) {
       const campaign = await dbGet('SELECT * FROM campaigns WHERE id = ?', dueSlot.campaign_id);
       if (!campaign) {
         await dbRun(`UPDATE scheduled_slots SET status = 'cancelled' WHERE id = ?`, dueSlot.id);
-      } else {
-        if (dueSlot.status === 'pending') {
-          await dbRun(`UPDATE scheduled_slots SET status = 'running' WHERE id = ?`, dueSlot.id);
-        }
-
-        const lastSentMs = campaign.last_sent_at ? new Date(campaign.last_sent_at).getTime() : 0;
-        const spacingMs = Math.max(10, Number(dueSlot.spacing_seconds) || 30) * 1000;
-        if (now.getTime() - lastSentMs >= spacingMs) {
-          if (dueSlot.sent_count >= dueSlot.batch_size) {
-            await dbRun(`UPDATE scheduled_slots SET status = 'completed' WHERE id = ?`, dueSlot.id);
-            schedulerState.lastAction = `Takvim oturumu #${dueSlot.id} tamamlandı`;
-          } else {
-            const nextLead = await dbGet(
-              `SELECT * FROM leads
-               WHERE campaign_id = ?
-                 AND status = 'pending'
-                 AND (scheduled_for IS NULL OR scheduled_for = '')
-               ORDER BY id ASC
-               LIMIT 1`,
-              campaign.id
-            );
-
-            if (!nextLead) {
-              await dbRun(
-                `UPDATE scheduled_slots SET status = 'completed' WHERE id = ?`,
-                dueSlot.id
-              );
-              schedulerState.lastAction = `Takvim oturumu #${dueSlot.id}: bekleyen firma kalmadı`;
-            } else {
-              const res = await dispatchEmailToLead({ campaign, lead: nextLead });
-              trackDispatchOutcome(res);
-              const newCount =
-                res.status === 'sent' ? dueSlot.sent_count + 1 : dueSlot.sent_count;
-              const done = newCount >= dueSlot.batch_size;
-              await dbRun(
-                `UPDATE scheduled_slots SET sent_count = ?, status = ? WHERE id = ?`,
-                newCount,
-                done ? 'completed' : 'running',
-                dueSlot.id
-              );
-              schedulerState.lastSentAt = now.toISOString();
-              schedulerState.lastAction = `Takvim oturumu #${dueSlot.id}: ${nextLead.company_name} (${newCount}/${dueSlot.batch_size})`;
-              return { ok: true, action: 'slot_send', result: res };
-            }
-          }
-        }
+        continue;
       }
+
+      if (dueSlot.sent_count >= dueSlot.batch_size) {
+        await dbRun(`UPDATE scheduled_slots SET status = 'completed' WHERE id = ?`, dueSlot.id);
+        schedulerState.lastAction = `Takvim oturumu #${dueSlot.id} tamamlandı`;
+        continue;
+      }
+
+      if (dueSlot.status === 'pending') {
+        await dbRun(`UPDATE scheduled_slots SET status = 'running' WHERE id = ?`, dueSlot.id);
+      }
+
+      const lastSentMs = campaign.last_sent_at ? new Date(campaign.last_sent_at).getTime() : 0;
+      const spacingMs = Math.max(10, Number(dueSlot.spacing_seconds) || 30) * 1000;
+      if (now.getTime() - lastSentMs < spacingMs) {
+        // Respect this slot's spacing without starving other due slots!
+        continue;
+      }
+
+      const nextLead = await dbGet(
+        `SELECT * FROM leads
+         WHERE campaign_id = ?
+           AND status = 'pending'
+           AND (scheduled_for IS NULL OR scheduled_for = '')
+         ORDER BY id ASC
+         LIMIT 1`,
+        campaign.id
+      );
+
+      if (!nextLead) {
+        await dbRun(`UPDATE scheduled_slots SET status = 'completed' WHERE id = ?`, dueSlot.id);
+        schedulerState.lastAction = `Takvim oturumu #${dueSlot.id}: bekleyen firma kalmadı`;
+        continue;
+      }
+
+      const res = await dispatchEmailToLead({ campaign, lead: nextLead });
+      trackDispatchOutcome(res);
+      const newCount = res.status === 'sent' ? dueSlot.sent_count + 1 : dueSlot.sent_count;
+      const done = newCount >= dueSlot.batch_size;
+      await dbRun(
+        `UPDATE scheduled_slots SET sent_count = ?, status = ? WHERE id = ?`,
+        newCount,
+        done ? 'completed' : 'running',
+        dueSlot.id
+      );
+      schedulerState.lastSentAt = now.toISOString();
+      schedulerState.lastAction = `Takvim oturumu #${dueSlot.id}: ${nextLead.company_name} (${newCount}/${dueSlot.batch_size})`;
+      return { ok: true, action: 'slot_send', result: res };
     }
 
     // 3. Active interval-mode campaigns
@@ -228,7 +234,14 @@ export async function runSchedulerTick() {
         const discIntervalMs =
           Math.max(1, Number(campaign.auto_discover_interval_hours) || 24) * 3600 * 1000;
 
-        if (!isRunning && now.getTime() - lastDiscMs >= discIntervalMs) {
+        if (!isRunning && now.getTime() - lastDiscMs >= discIntervalMs && String(campaign.keywords || '').trim()) {
+          // Stamp last_discovery_at up-front so failed/empty auto-discoveries never infinite-loop every 15s
+          await dbRun(
+            `UPDATE campaigns SET last_discovery_at = ?, updated_at = ? WHERE id = ?`,
+            now.toISOString(),
+            now.toISOString(),
+            campaign.id
+          ).catch(() => {});
           schedulerState.lastAction = `${campaign.name} için otomatik piyasa taraması başlatıldı`;
           runLeadDiscovery({
             campaignId: campaign.id,

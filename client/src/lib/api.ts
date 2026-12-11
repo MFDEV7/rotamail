@@ -166,7 +166,6 @@ export interface AppSettings {
   from_name: string;
   from_email: string;
   reply_to: string;
-  dry_run: boolean;
   scheduler_enabled: boolean;
   global_daily_limit: number;
   include_unsubscribe_footer: boolean;
@@ -281,17 +280,44 @@ export function setUnauthorizedHandler(fn: (() => void) | null) {
   unauthorizedHandler = fn;
 }
 
-async function request<T>(
+// Single-flight refresh promise so concurrent 401s coalesce into ONE POST /api/auth/refresh
+let refreshInFlight: Promise<boolean> | null = null;
+
+async function refreshSession(): Promise<boolean> {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch('/api/auth/refresh', {
+        method: 'POST',
+        credentials: 'include',
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'RotaMail',
+        },
+      });
+      return res.ok;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+      refreshInFlight = null;
+    }
+  })();
+  return refreshInFlight;
+}
+
+async function fetchWithTimeout(
   path: string,
   init?: RequestInit & { timeoutMs?: number }
-): Promise<T> {
+): Promise<Response> {
   const timeoutMs = init?.timeoutMs ?? 35000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-  let res: Response;
   try {
-    res = await fetch(path, {
+    return await fetch(path, {
       credentials: 'include',
       ...init,
       signal: init?.signal || controller.signal,
@@ -309,6 +335,21 @@ async function request<T>(
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function request<T>(
+  path: string,
+  init?: RequestInit & { timeoutMs?: number }
+): Promise<T> {
+  let res = await fetchWithTimeout(path, init);
+
+  // Seamless 15-minute JWT refresh + single retry before logging user out
+  if (res.status === 401 && !path.startsWith('/api/auth/')) {
+    const refreshed = await refreshSession();
+    if (refreshed) {
+      res = await fetchWithTimeout(path, init);
+    }
+  }
 
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && !path.startsWith('/api/auth/')) {
@@ -318,6 +359,45 @@ async function request<T>(
     throw new Error(data.error || `Sunucu hatası (${res.status})`);
   }
   return data as T;
+}
+
+export async function downloadAuthenticatedFile(path: string, filename: string): Promise<void> {
+  let res = await fetchWithTimeout(path, { method: 'GET', timeoutMs: 45000 });
+  if (res.status === 401) {
+    const refreshed = await refreshSession();
+    if (refreshed) {
+      res = await fetchWithTimeout(path, { method: 'GET', timeoutMs: 45000 });
+    }
+  }
+  if (res.status === 401) {
+    unauthorizedHandler?.();
+    throw new Error('Oturum süresi doldu. Lütfen tekrar giriş yapın.');
+  }
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.error || `Dosya indirilemedi (${res.status})`);
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objectUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}
+
+export function safeHttpHref(raw: string | null | undefined): string | null {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export const api = {

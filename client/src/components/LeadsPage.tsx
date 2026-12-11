@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import {
   api,
+  downloadAuthenticatedFile,
   type Campaign,
   type CountryGroup,
   type CountryItem,
@@ -29,6 +30,7 @@ import {
   type Lead,
   formatDateTimeTR,
   normalizeDiscoveryProgress,
+  safeHttpHref,
   toLocalDateTimeInput,
   toSafeIsoDate,
 } from '@/lib/api';
@@ -62,8 +64,10 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
   const [maxLeads, setMaxLeads] = useState(60);
   const [multiEmailPerCompany, setMultiEmailPerCompany] = useState(true);
   const [progress, setProgress] = useState<DiscoveryProgress | null>(null);
+  const [startingDiscovery, setStartingDiscovery] = useState(false);
   const [discovering, setDiscovering] = useState(false);
   const nullPollCountRef = useRef(0);
+  const loadLeadsRef = useRef<() => Promise<void>>(async () => {});
 
   const [leads, setLeads] = useState<Lead[]>([]);
   const [statusFilter, setStatusFilter] = useState('all');
@@ -100,7 +104,11 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
   }, []);
 
   useEffect(() => {
-    if (!selectedCampaignId && campaigns.length > 0) {
+    if (campaigns.length === 0) {
+      if (selectedCampaignId !== 0) setSelectedCampaignId(0);
+      return;
+    }
+    if (!selectedCampaignId || !campaigns.some((c) => c.id === selectedCampaignId)) {
       const first = campaigns[0];
       setSelectedCampaignId(first.id);
       setKeywords(first.keywords || '');
@@ -118,6 +126,9 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
   const handleCampaignSelect = (id: number) => {
     setSelectedCampaignId(id);
     setSelectedIds([]);
+    setProgress(null);
+    setDiscovering(false);
+    nullPollCountRef.current = 0;
     const camp = campaigns.find((c) => c.id === id);
     if (camp) {
       setKeywords(camp.keywords || '');
@@ -192,13 +203,18 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       // ignore transient
     }
   };
+  loadLeadsRef.current = loadLeads;
 
   useEffect(() => {
     loadLeads();
   }, [selectedCampaignId, statusFilter, countryFilter, search]);
 
   useEffect(() => {
-    if (!selectedCampaignId) return;
+    if (!selectedCampaignId) {
+      setProgress(null);
+      setDiscovering(false);
+      return;
+    }
     let stop = false;
 
     const poll = async () => {
@@ -212,19 +228,23 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
           const running = normalized.status === 'running';
           setDiscovering(running);
           if (!running) {
-            loadLeads();
+            loadLeadsRef.current();
             onGlobalRefresh();
           }
         } else if (discovering) {
           nullPollCountRef.current += 1;
           if (nullPollCountRef.current >= 2) {
             setDiscovering(false);
-            loadLeads();
+            setProgress(null);
+            loadLeadsRef.current();
             onGlobalRefresh();
             onToast(
               'Sunucu yeniden başlatıldığı için aktif tarama durumu sıfırlandı; kaydedilen firmalar yüklendi.'
             );
           }
+        } else {
+          // Clear stale progress when switching to a campaign with no active/recent scan
+          setProgress(null);
         }
       } catch {
         // transient network hiccup — keep polling until recovered
@@ -256,7 +276,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
     }
     try {
       nullPollCountRef.current = 0;
-      setDiscovering(true);
+      setStartingDiscovery(true);
       const res = await api.startDiscovery({
         campaignId: selectedCampaignId,
         keywords: keywords.trim(),
@@ -276,6 +296,8 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
     } catch (err) {
       setDiscovering(false);
       onToast(err instanceof Error ? err.message : 'Tarama başlatılamadı', 'err');
+    } finally {
+      setStartingDiscovery(false);
     }
   };
 
@@ -486,10 +508,18 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <a href={exportUrl} download="rotamail-firmalar.csv" className="btn-secondary">
+          <button
+            type="button"
+            onClick={() =>
+              downloadAuthenticatedFile(exportUrl, 'rotamail-firmalar.csv').catch((err) =>
+                onToast(err instanceof Error ? err.message : 'CSV indirilemedi', 'err')
+              )
+            }
+            className="btn-secondary"
+          >
             <Download size={15} />
             CSV İndir
-          </a>
+          </button>
           <button
             type="button"
             onClick={() => setShowCsvModal(true)}
@@ -738,14 +768,14 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
             )}
             <button
               type="button"
-              disabled={discovering || selectedCountries.length === 0}
+              disabled={discovering || startingDiscovery || selectedCountries.length === 0}
               onClick={startDiscovery}
               className="btn-primary min-w-[235px]"
             >
-              {discovering ? (
+              {discovering || startingDiscovery ? (
                 <>
                   <Loader2 size={15} className="animate-spin" />
-                  Küresel Tarama Sürüyor...
+                  {startingDiscovery ? 'Başlatılıyor...' : 'Küresel Tarama Sürüyor...'}
                 </>
               ) : (
                 <>
@@ -1075,17 +1105,20 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                         <td className="py-3 px-3">
                           <div className="font-semibold text-ink">{lead.company_name}</div>
                           <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted mt-0.5">
-                            {lead.website && (
-                              <a
-                                href={lead.website}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex items-center gap-1 hover:text-accent truncate max-w-[175px]"
-                              >
-                                {lead.website.replace(/^https?:\/\/(www\.)?/i, '')}
-                                <ExternalLink size={11} />
-                              </a>
-                            )}
+                            {(() => {
+                              const safeUrl = safeHttpHref(lead.website);
+                              return safeUrl ? (
+                                <a
+                                  href={safeUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 hover:text-accent truncate max-w-[175px]"
+                                >
+                                  {safeUrl.replace(/^https?:\/\/(www\.)?/i, '')}
+                                  <ExternalLink size={11} />
+                                </a>
+                              ) : null;
+                            })()}
                             {lead.phone && (
                               <span className="font-mono text-[11px] inline-flex items-center gap-1">
                                 <Phone size={10} /> {lead.phone}

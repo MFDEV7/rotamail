@@ -24,7 +24,7 @@ import {
   COUNTRY_GROUPS,
   activeDiscoveryState,
   cancelLeadDiscovery,
-  isValidBusinessEmail,
+  normalizeBusinessEmail,
   normalizeCountryCodes,
   startLeadDiscoveryJob,
   verifyEmailMx,
@@ -54,6 +54,7 @@ import {
   createRateLimiter,
   hashPassword,
   hashToken,
+  isHttpsRequest,
   recordFailedLogin,
   safeEqualStrings,
   setAuthCookies,
@@ -99,10 +100,49 @@ app.use(
   })
 );
 
-// 2. Strict CORS
+// --- Shared Validation & Sanitization Helpers ---
+function parsePositiveInt(val) {
+  const n = Number(val);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function parseOptionalIsoDate(val) {
+  if (val === undefined) return { provided: false, value: null, invalid: false };
+  if (val === null || String(val).trim() === '') return { provided: true, value: null, invalid: false };
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return { provided: true, value: null, invalid: true };
+  return { provided: true, value: d.toISOString(), invalid: false };
+}
+
+function sanitizeHttpUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  let candidate = s;
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(candidate)) {
+    candidate = `https://${candidate}`;
+  }
+  try {
+    const u = new URL(candidate);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return u.href;
+  } catch {
+    return '';
+  }
+}
+
+function escapeCsvCell(val) {
+  let str = String(val ?? '');
+  // Neutralize Excel/Sheets Formula & DDE Injection (CWE-1236)
+  if (/^[\t\r\n]*[=+\-@]/.test(str)) {
+    str = `'${str}`;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
+}
+
+// 2. Same-Origin-Aware Strict CORS (works on Render custom domains, VPS, LAN, and localhost)
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
-  .map((s) => s.trim())
+  .map((s) => s.trim().replace(/\/+$/, ''))
   .filter(Boolean);
 
 if (process.env.RENDER_EXTERNAL_URL) {
@@ -110,16 +150,24 @@ if (process.env.RENDER_EXTERNAL_URL) {
 }
 
 app.use(
-  cors({
-    origin(origin, cb) {
-      if (!origin) return cb(null, true);
-      if (allowedOrigins.includes(origin)) return cb(null, true);
-      if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
-        return cb(null, true);
-      }
-      return cb(new Error('CORS engellendi.'));
-    },
-    credentials: true,
+  cors((req, cb) => {
+    const origin = req.headers.origin;
+    if (!origin) return cb(null, { origin: true, credentials: true });
+
+    const normalizedOrigin = origin.replace(/\/+$/, '');
+    const host = req.get('host');
+    const requestOwnOrigin = host ? `${isHttpsRequest(req) ? 'https' : 'http'}://${host}` : '';
+
+    if (
+      (requestOwnOrigin && normalizedOrigin.toLowerCase() === requestOwnOrigin.toLowerCase()) ||
+      allowedOrigins.includes(normalizedOrigin) ||
+      /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(normalizedOrigin)
+    ) {
+      return cb(null, { origin: true, credentials: true });
+    }
+
+    // Disallow cross-origin without triggering 500 Internal Server Error
+    return cb(null, { origin: false });
   })
 );
 
@@ -203,48 +251,99 @@ async function getAuthenticatedUserFromRequest(req) {
   }
 }
 
+// Concurrency grace window (10s) so simultaneous requests (StrictMode / multi-tab wake)
+// sharing a just-rotated refresh token coalesce instead of falsely triggering reuse revocation.
+const recentRotations = new Map();
+
+setInterval(() => {
+  const cutoff = Date.now() - 15_000;
+  for (const [k, v] of recentRotations.entries()) {
+    if (v.rotatedAt < cutoff) recentRotations.delete(k);
+  }
+}, 30_000).unref();
+
 async function tryRotateRefreshToken(req, res) {
   const refreshToken = req.cookies?.rotamail_refresh || '';
   if (!refreshToken) return null;
 
   try {
     const payload = verifyRefreshToken(refreshToken, DATA_DIR);
-    const stored = await dbGet(
-      'SELECT * FROM refresh_tokens WHERE jti = ?',
-      String(payload.jti)
-    );
+    const jti = String(payload.jti);
+    const incomingHash = hashToken(refreshToken);
 
-    if (!stored) return null;
-
-    if (stored.revoked === 1) {
-      await dbRun('UPDATE users SET token_version = token_version + 1 WHERE id = ?', stored.user_id);
-      await dbRun('UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?', stored.user_id);
-      await logSecurityEvent({
-        event: 'token_reuse_detected',
-        ip: req.ip,
-        userAgent: req.headers['user-agent'],
-        detail: `İptal edilmiş refresh token tekrar kullanıldı (user #${stored.user_id}); tüm oturumlar kapatıldı.`,
-      });
-      clearAuthCookies(res, req);
-      return null;
+    // 1. Coalesce concurrent requests carrying the same just-rotated token within 10s grace window
+    const cached = recentRotations.get(jti);
+    if (cached && cached.tokenHash === incomingHash && Date.now() - cached.rotatedAt < 10_000) {
+      const outcome = await cached.promise;
+      if (!outcome) return null;
+      setAuthCookies(res, req, outcome.accessToken, outcome.refreshToken);
+      return outcome.user;
     }
 
+    const stored = await dbGet('SELECT * FROM refresh_tokens WHERE jti = ?', jti);
+    if (!stored) return null;
+
     if (
-      stored.token_hash !== hashToken(refreshToken) ||
+      stored.token_hash !== incomingHash ||
       new Date(stored.expires_at).getTime() <= Date.now()
     ) {
       return null;
     }
 
-    const user = await dbGet(
-      'SELECT id, name, email, role, token_version, last_login_at FROM users WHERE id = ?',
-      stored.user_id
-    );
-    if (!user || user.token_version !== payload.ver) return null;
+    // 2. Register in-flight rotation promise synchronously BEFORE atomic SQL revoke
+    let resolveRotation;
+    const rotationPromise = new Promise((r) => {
+      resolveRotation = r;
+    });
+    const entry = {
+      tokenHash: incomingHash,
+      rotatedAt: Date.now(),
+      promise: rotationPromise,
+    };
+    recentRotations.set(jti, entry);
 
-    await dbRun('UPDATE refresh_tokens SET revoked = 1 WHERE jti = ?', stored.jti);
-    await issueSessionTokens(user, req, res);
-    return user;
+    try {
+      // Atomic single-winner revocation
+      const revokeRes = await dbRun(
+        'UPDATE refresh_tokens SET revoked = 1 WHERE jti = ? AND revoked = 0',
+        jti
+      );
+
+      if (revokeRes.changes === 0) {
+        // Truly revoked outside our grace window -> real token reuse attack!
+        recentRotations.delete(jti);
+        resolveRotation(null);
+        await dbRun('UPDATE users SET token_version = token_version + 1 WHERE id = ?', stored.user_id);
+        await dbRun('UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?', stored.user_id);
+        await logSecurityEvent({
+          event: 'token_reuse_detected',
+          ip: req.ip,
+          userAgent: req.headers['user-agent'],
+          detail: `İptal edilmiş refresh token tekrar kullanıldı (user #${stored.user_id}); tüm oturumlar kapatıldı.`,
+        });
+        clearAuthCookies(res, req);
+        return null;
+      }
+
+      const user = await dbGet(
+        'SELECT id, name, email, role, token_version, last_login_at FROM users WHERE id = ?',
+        stored.user_id
+      );
+      if (!user || user.token_version !== payload.ver) {
+        recentRotations.delete(jti);
+        resolveRotation(null);
+        return null;
+      }
+
+      const tokens = await issueSessionTokens(user, req, res);
+      entry.rotatedAt = Date.now();
+      resolveRotation({ user, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken });
+      return user;
+    } catch (innerErr) {
+      recentRotations.delete(jti);
+      resolveRotation(null);
+      throw innerErr;
+    }
   } catch {
     return null;
   }
@@ -262,6 +361,21 @@ async function requireAuth(req, res, next) {
   next();
 }
 
+let lastExternalPingLogMs = 0;
+
+async function recordExternalPingLog(endpointPath) {
+  const baseUrl = (process.env.RENDER_EXTERNAL_URL || '').replace(/\/+$/, '') || 'self';
+  await dbRun(
+    `INSERT INTO ping_logs (target_url, status_code, ok, latency_ms, source, error_message, pinged_at)
+     VALUES (?, 200, 1, 0, 'external_cron', '', ?)`,
+    `${baseUrl}${endpointPath}`,
+    new Date().toISOString()
+  ).catch(() => {});
+  await dbRun(
+    `DELETE FROM ping_logs WHERE id NOT IN (SELECT id FROM ping_logs ORDER BY id DESC LIMIT 100)`
+  ).catch(() => {});
+}
+
 // --- Public Health & Lightweight Keep-Alive Ping Endpoints ---
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, status: 'up', db: DB_DRIVER, time: new Date().toISOString() });
@@ -269,13 +383,9 @@ app.get('/api/health', (_req, res) => {
 
 app.get('/api/ping', async (req, res) => {
   const src = String(req.query.source || '').trim();
-  if (src === 'external') {
-    await dbRun(
-      `INSERT INTO ping_logs (target_url, status_code, ok, latency_ms, source, error_message, pinged_at)
-       VALUES (?, 200, 1, 0, 'external_cron', '', ?)`,
-      `${req.protocol}://${req.get('host')}/api/ping`,
-      new Date().toISOString()
-    ).catch(() => {});
+  if (src === 'external' && Date.now() - lastExternalPingLogMs >= 60_000) {
+    lastExternalPingLogMs = Date.now();
+    await recordExternalPingLog('/api/ping');
   }
   res.json({ pong: true, time: new Date().toISOString() });
 });
@@ -292,12 +402,7 @@ app.all('/api/cron/tick', async (req, res) => {
   if (!safeEqualStrings(provided, expected)) {
     return res.status(401).json({ error: 'Geçersiz cron anahtarı.' });
   }
-  await dbRun(
-    `INSERT INTO ping_logs (target_url, status_code, ok, latency_ms, source, error_message, pinged_at)
-     VALUES (?, 200, 1, 0, 'external_cron', '', ?)`,
-    `${req.protocol}://${req.get('host')}/api/cron/tick`,
-    new Date().toISOString()
-  ).catch(() => {});
+  await recordExternalPingLog('/api/cron/tick');
   const result = await runSchedulerTick();
   res.json({ ok: true, action: result.action, time: new Date().toISOString() });
 });
@@ -325,57 +430,76 @@ app.get('/api/auth/status', async (req, res) => {
   });
 });
 
+let setupInFlight = false;
+
 app.post('/api/auth/setup', authLimiter, async (req, res) => {
-  const countRow = await dbGet('SELECT COUNT(*) AS count FROM users');
-  if (Number(countRow?.count || 0) > 0) {
-    return res.status(403).json({
-      error: 'Yönetici hesabı zaten oluşturulmuş. Yeni kayıt kapalıdır.',
+  if (setupInFlight) {
+    return res.status(409).json({ error: 'İlk kurulum zaten işleniyor; lütfen birkaç saniye bekleyin.' });
+  }
+  setupInFlight = true;
+  try {
+    const countRow = await dbGet('SELECT COUNT(*) AS count FROM users');
+    if (Number(countRow?.count || 0) > 0) {
+      return res.status(403).json({
+        error: 'Yönetici hesabı zaten oluşturulmuş. Yeni kayıt kapalıdır.',
+      });
+    }
+
+    const name = String(req.body?.name || '').trim();
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+
+    if (name.length < 2) {
+      return res.status(400).json({ error: 'Ad Soyad en az 2 karakter olmalıdır.' });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Geçerli bir e-posta adresi girin.' });
+    }
+    const pwErr = validateStrongPassword(password);
+    if (pwErr) return res.status(400).json({ error: pwErr });
+
+    const now = new Date().toISOString();
+    const passwordHash = hashPassword(password);
+
+    // Atomic single-owner insert prevents TOCTOU race across concurrent Turso requests
+    const result = await dbRun(
+      `INSERT INTO users (name, email, password_hash, role, token_version, created_at, last_login_at)
+       SELECT ?, ?, ?, 'owner', 1, ?, ?
+       WHERE NOT EXISTS (SELECT 1 FROM users)`,
+      name,
+      email,
+      passwordHash,
+      now,
+      now
+    );
+
+    if (result.changes === 0) {
+      return res.status(403).json({
+        error: 'Yönetici hesabı zaten oluşturulmuş. Yeni kayıt kapalıdır.',
+      });
+    }
+
+    const user = await dbGet(
+      'SELECT id, name, email, role, token_version FROM users WHERE email = ?',
+      email
+    );
+
+    await issueSessionTokens(user, req, res);
+    await logSecurityEvent({
+      event: 'owner_created',
+      email,
+      ip: req.ip,
+      userAgent: req.headers['user-agent'],
+      detail: 'İlk yönetici hesabı oluşturuldu ve JWT oturumu başlatıldı.',
     });
+
+    res.status(201).json({
+      ok: true,
+      user: { id: user.id, name: user.name, email: user.email, role: user.role },
+    });
+  } finally {
+    setupInFlight = false;
   }
-
-  const name = String(req.body?.name || '').trim();
-  const email = String(req.body?.email || '').trim().toLowerCase();
-  const password = String(req.body?.password || '');
-
-  if (name.length < 2) {
-    return res.status(400).json({ error: 'Ad Soyad en az 2 karakter olmalıdır.' });
-  }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    return res.status(400).json({ error: 'Geçerli bir e-posta adresi girin.' });
-  }
-  const pwErr = validateStrongPassword(password);
-  if (pwErr) return res.status(400).json({ error: pwErr });
-
-  const now = new Date().toISOString();
-  const passwordHash = hashPassword(password);
-  const result = await dbRun(
-    `INSERT INTO users (name, email, password_hash, role, token_version, created_at, last_login_at)
-     VALUES (?, ?, ?, 'owner', 1, ?, ?)`,
-    name,
-    email,
-    passwordHash,
-    now,
-    now
-  );
-
-  const user = await dbGet(
-    'SELECT id, name, email, role, token_version FROM users WHERE id = ?',
-    Number(result.lastInsertRowid)
-  );
-
-  await issueSessionTokens(user, req, res);
-  await logSecurityEvent({
-    event: 'owner_created',
-    email,
-    ip: req.ip,
-    userAgent: req.headers['user-agent'],
-    detail: 'İlk yönetici hesabı oluşturuldu ve JWT oturumu başlatıldı.',
-  });
-
-  res.status(201).json({
-    ok: true,
-    user: { id: user.id, name: user.name, email: user.email, role: user.role },
-  });
 });
 
 app.post('/api/auth/login', authLimiter, async (req, res) => {
@@ -580,7 +704,7 @@ app.get('/api/dashboard', async (_req, res) => {
     (
       await dbGet(
         `SELECT COUNT(*) AS count FROM dispatch_logs
-         WHERE strftime('%Y-%m', sent_at, '+3 hours') = strftime('%Y-%m', 'now', '+3 hours', '-1 month')
+         WHERE strftime('%Y-%m', sent_at, '+3 hours') = strftime('%Y-%m', 'now', '+3 hours', 'start of month', '-1 month')
            AND status = 'sent'`
       )
     )?.count || 0
@@ -735,8 +859,16 @@ app.get('/api/campaigns', async (_req, res) => {
 
 app.post('/api/campaigns', async (req, res) => {
   const b = req.body || {};
-  if (!b.name || !b.subject || !b.body_text) {
+  const name = String(b.name || '').trim();
+  const subject = String(b.subject || '').trim();
+  const bodyText = String(b.body_text || '').trim();
+  if (!name || !subject || !bodyText) {
     return res.status(400).json({ error: 'Kampanya adı, konu ve e-posta içeriği zorunludur.' });
+  }
+  const startDateParsed = parseOptionalIsoDate(b.start_date);
+  const endDateParsed = parseOptionalIsoDate(b.end_date);
+  if (startDateParsed.invalid || endDateParsed.invalid) {
+    return res.status(400).json({ error: 'Geçersiz başlangıç veya bitiş tarihi formatı.' });
   }
   const now = new Date().toISOString();
   const result = await dbRun(
@@ -747,22 +879,22 @@ app.post('/api/campaigns', async (req, res) => {
       single_send_only, auto_discover, auto_discover_interval_hours,
       created_at, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    String(b.name).trim(),
+    name,
     String(b.company_name || '').trim(),
     String(b.sector || 'Genel B2B').trim(),
     String(b.keywords || '').trim(),
     String(b.cities || '').trim(),
     normalizeCountryCodes(b.countries || 'TR').join(','),
-    String(b.subject).trim(),
-    String(b.body_text).trim(),
+    subject,
+    bodyText,
     b.status === 'active' ? 'active' : 'paused',
     ['interval', 'dates', 'both'].includes(b.schedule_mode) ? b.schedule_mode : 'interval',
     Math.max(1, Number(b.interval_minutes) || 15),
     Math.max(1, Number(b.daily_limit) || 40),
     String(b.send_window_start || '09:00'),
     String(b.send_window_end || '18:00'),
-    b.start_date || null,
-    b.end_date || null,
+    startDateParsed.value,
+    endDateParsed.value,
     b.single_send_only === false || b.single_send_only === 0 ? 0 : 1,
     b.auto_discover === false || b.auto_discover === 0 ? 0 : 1,
     Math.max(1, Number(b.auto_discover_interval_hours) || 24),
@@ -775,11 +907,41 @@ app.post('/api/campaigns', async (req, res) => {
 });
 
 app.put('/api/campaigns/:id', async (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Geçersiz kampanya kimliği.' });
   const existing = await dbGet('SELECT * FROM campaigns WHERE id = ?', id);
   if (!existing) return res.status(404).json({ error: 'Kampanya bulunamadı.' });
 
   const b = req.body || {};
+  const startDateParsed = parseOptionalIsoDate(b.start_date);
+  const endDateParsed = parseOptionalIsoDate(b.end_date);
+  if (startDateParsed.invalid || endDateParsed.invalid) {
+    return res.status(400).json({ error: 'Geçersiz başlangıç veya bitiş tarihi formatı.' });
+  }
+
+  const nextName = b.name !== undefined ? String(b.name || '').trim() : existing.name;
+  const nextSubject = b.subject !== undefined ? String(b.subject || '').trim() : existing.subject;
+  const nextBody = b.body_text !== undefined ? String(b.body_text || '').trim() : existing.body_text;
+  if (!nextName || !nextSubject || !nextBody) {
+    return res.status(400).json({ error: 'Kampanya adı, konu ve e-posta içeriği boş bırakılamaz.' });
+  }
+
+  const validStatuses = ['active', 'paused', 'completed'];
+  const nextStatus =
+    b.status !== undefined
+      ? validStatuses.includes(b.status)
+        ? b.status
+        : existing.status
+      : existing.status;
+
+  const validModes = ['interval', 'dates', 'both'];
+  const nextMode =
+    b.schedule_mode !== undefined
+      ? validModes.includes(b.schedule_mode)
+        ? b.schedule_mode
+        : existing.schedule_mode
+      : existing.schedule_mode;
+
   const now = new Date().toISOString();
   await dbRun(
     `UPDATE campaigns SET
@@ -790,28 +952,32 @@ app.put('/api/campaigns/:id', async (req, res) => {
       single_send_only = ?, auto_discover = ?, auto_discover_interval_hours = ?,
       updated_at = ?
      WHERE id = ?`,
-    b.name !== undefined ? String(b.name).trim() : existing.name,
-    b.company_name !== undefined ? String(b.company_name).trim() : existing.company_name,
-    b.sector !== undefined ? String(b.sector).trim() : existing.sector,
-    b.keywords !== undefined ? String(b.keywords).trim() : existing.keywords,
-    b.cities !== undefined ? String(b.cities).trim() : existing.cities,
+    nextName,
+    b.company_name !== undefined ? String(b.company_name || '').trim() : existing.company_name,
+    b.sector !== undefined ? String(b.sector || '').trim() : existing.sector,
+    b.keywords !== undefined ? String(b.keywords || '').trim() : existing.keywords,
+    b.cities !== undefined ? String(b.cities || '').trim() : existing.cities,
     b.countries !== undefined
       ? normalizeCountryCodes(b.countries).join(',')
       : existing.countries || 'TR',
-    b.subject !== undefined ? String(b.subject).trim() : existing.subject,
-    b.body_text !== undefined ? String(b.body_text).trim() : existing.body_text,
-    b.status !== undefined ? b.status : existing.status,
-    b.schedule_mode !== undefined ? b.schedule_mode : existing.schedule_mode,
+    nextSubject,
+    nextBody,
+    nextStatus,
+    nextMode,
     b.interval_minutes !== undefined
       ? Math.max(1, Number(b.interval_minutes) || 15)
       : existing.interval_minutes,
     b.daily_limit !== undefined
       ? Math.max(1, Number(b.daily_limit) || 40)
       : existing.daily_limit,
-    b.send_window_start !== undefined ? b.send_window_start : existing.send_window_start,
-    b.send_window_end !== undefined ? b.send_window_end : existing.send_window_end,
-    b.start_date !== undefined ? b.start_date || null : existing.start_date,
-    b.end_date !== undefined ? b.end_date || null : existing.end_date,
+    b.send_window_start !== undefined
+      ? String(b.send_window_start || '09:00')
+      : existing.send_window_start,
+    b.send_window_end !== undefined
+      ? String(b.send_window_end || '18:00')
+      : existing.send_window_end,
+    startDateParsed.provided ? startDateParsed.value : existing.start_date,
+    endDateParsed.provided ? endDateParsed.value : existing.end_date,
     b.single_send_only !== undefined
       ? b.single_send_only
         ? 1
@@ -829,7 +995,8 @@ app.put('/api/campaigns/:id', async (req, res) => {
 });
 
 app.post('/api/campaigns/:id/toggle', async (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Geçersiz kampanya kimliği.' });
   const existing = await dbGet('SELECT * FROM campaigns WHERE id = ?', id);
   if (!existing) return res.status(404).json({ error: 'Kampanya bulunamadı.' });
   const nextStatus = existing.status === 'active' ? 'paused' : 'active';
@@ -843,7 +1010,10 @@ app.post('/api/campaigns/:id/toggle', async (req, res) => {
 });
 
 app.delete('/api/campaigns/:id', async (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Geçersiz kampanya kimliği.' });
+  cancelLeadDiscovery(id);
+  activeDiscoveryState.delete(id);
   await dbRun('DELETE FROM leads WHERE campaign_id = ?', id);
   await dbRun('DELETE FROM scheduled_slots WHERE campaign_id = ?', id);
   await dbRun('DELETE FROM discovery_runs WHERE campaign_id = ?', id);
@@ -860,8 +1030,8 @@ app.post('/api/discovery/start', discoveryLimiter, async (req, res) => {
   try {
     const { campaignId, keywords, cities, countries, maxLeads, multiEmailPerCompany } =
       req.body || {};
-    const cid = Number(campaignId);
-    if (!cid) return res.status(400).json({ error: 'Kampanya seçimi gerekli.' });
+    const cid = parsePositiveInt(campaignId);
+    if (!cid) return res.status(400).json({ error: 'Geçerli bir kampanya seçimi gerekli.' });
 
     const existing = activeDiscoveryState.get(cid);
     if (existing && existing.status === 'running') {
@@ -907,13 +1077,15 @@ app.post('/api/discovery/start', discoveryLimiter, async (req, res) => {
 });
 
 app.post('/api/discovery/cancel/:campaignId', (req, res) => {
-  const cid = Number(req.params.campaignId);
+  const cid = parsePositiveInt(req.params.campaignId);
+  if (!cid) return res.status(400).json({ error: 'Geçersiz kampanya kimliği.' });
   const cancelled = cancelLeadDiscovery(cid);
   res.json({ ok: true, cancelled });
 });
 
 app.get('/api/discovery/status/:campaignId', (req, res) => {
-  const cid = Number(req.params.campaignId);
+  const cid = parsePositiveInt(req.params.campaignId);
+  if (!cid) return res.status(400).json({ error: 'Geçersiz kampanya kimliği.' });
   res.json({ state: activeDiscoveryState.get(cid) || null });
 });
 
@@ -935,8 +1107,10 @@ app.get('/api/leads', async (req, res) => {
   const params = [];
 
   if (campaignId && campaignId !== 'all') {
+    const cid = parsePositiveInt(campaignId);
+    if (!cid) return res.status(400).json({ error: 'Geçersiz kampanya filtresi.' });
     clauses.push('l.campaign_id = ?');
-    params.push(Number(campaignId));
+    params.push(cid);
   }
   if (status && status !== 'all') {
     clauses.push('l.status = ?');
@@ -970,21 +1144,36 @@ app.get('/api/leads', async (req, res) => {
 
 app.post('/api/leads', async (req, res) => {
   const b = req.body || {};
-  const campaignId = Number(b.campaignId || b.campaign_id);
-  const email = String(b.email || '').trim().toLowerCase();
+  const campaignId = parsePositiveInt(b.campaignId || b.campaign_id);
+  const email = normalizeBusinessEmail(b.email);
   const companyName = String(b.company_name || b.companyName || '').trim();
 
-  if (!campaignId || !email || !companyName) {
+  if (!campaignId || !companyName || !b.email) {
     return res.status(400).json({ error: 'Kampanya, firma adı ve e-posta zorunludur.' });
   }
-  if (!isValidBusinessEmail(email)) {
-    return res.status(400).json({ error: 'Geçersiz e-posta adresi formatı.' });
+  if (!email) {
+    return res.status(400).json({ error: 'Geçersiz kurumsal e-posta adresi formatı.' });
+  }
+
+  const campaign = await dbGet('SELECT id FROM campaigns WHERE id = ?', campaignId);
+  if (!campaign) {
+    return res.status(404).json({ error: 'Seçilen kampanya bulunamadı.' });
+  }
+
+  const schedParsed = parseOptionalIsoDate(b.scheduled_for);
+  if (schedParsed.invalid) {
+    return res.status(400).json({ error: 'Geçersiz planlama tarihi formatı.' });
+  }
+
+  if (await isEmailSuppressed(email)) {
+    return res.status(409).json({ error: 'Bu e-posta adresi kara listede bulunduğu için eklenemez.' });
   }
 
   const mxOk = await verifyEmailMx(email);
   const now = new Date().toISOString();
-  const scheduledFor = b.scheduled_for || null;
+  const scheduledFor = schedParsed.value;
   const status = scheduledFor ? 'scheduled' : 'pending';
+  const safeWebsite = sanitizeHttpUrl(b.website);
 
   const result = await dbRun(
     `INSERT OR IGNORE INTO leads (
@@ -994,10 +1183,10 @@ app.post('/api/leads', async (req, res) => {
     campaignId,
     companyName,
     email,
-    String(b.website || '').trim(),
+    safeWebsite,
     String(b.phone || '').trim(),
     String(b.city || '').trim(),
-    String(b.country || 'TR').trim().toUpperCase(),
+    normalizeCountryCodes(b.country || 'TR')[0],
     String(b.sector || '').trim(),
     mxOk ? 1 : 0,
     status,
@@ -1014,15 +1203,30 @@ app.post('/api/leads', async (req, res) => {
 
 app.post('/api/leads/import-csv', async (req, res) => {
   const { campaignId, csvText } = req.body || {};
-  const cid = Number(campaignId);
+  const cid = parsePositiveInt(campaignId);
   if (!cid || !csvText) {
     return res.status(400).json({ error: 'Kampanya ve CSV içeriği gerekli.' });
+  }
+  const campaign = await dbGet('SELECT id FROM campaigns WHERE id = ?', cid);
+  if (!campaign) {
+    return res.status(404).json({ error: 'Seçilen kampanya bulunamadı.' });
   }
 
   const lines = String(csvText)
     .split(/\r?\n/)
     .map((l) => l.trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .slice(0, 2000);
+
+  // Preload suppressed & existing emails once to avoid N×2 Turso round-trips
+  const [supRows, existingRows] = await Promise.all([
+    dbAll('SELECT LOWER(email) AS email FROM suppression_list'),
+    dbAll('SELECT LOWER(email) AS email FROM leads WHERE campaign_id = ?', cid),
+  ]);
+  const blocked = new Set([
+    ...supRows.map((r) => String(r.email || '').toLowerCase()),
+    ...existingRows.map((r) => String(r.email || '').toLowerCase()),
+  ]);
 
   let added = 0;
   let skipped = 0;
@@ -1031,21 +1235,21 @@ app.post('/api/leads/import-csv', async (req, res) => {
   for (const line of lines) {
     const parts = line.split(/[;,|\t]/).map((p) => p.trim().replace(/^"|"$/g, ''));
     const emailPart = parts.find((p) => p.includes('@'));
-    if (!emailPart || !isValidBusinessEmail(emailPart)) {
+    const email = normalizeBusinessEmail(emailPart);
+    if (!email || blocked.has(email)) {
       skipped++;
       continue;
     }
-    const email = emailPart.toLowerCase();
-    if (await isEmailSuppressed(email)) {
-      skipped++;
-      continue;
-    }
+    blocked.add(email);
+
     const otherParts = parts.filter((p) => p !== emailPart);
     const company = otherParts[0] || email.split('@')[1].split('.')[0];
     const city = otherParts[1] || '';
     const countryCandidate = (otherParts[2] || '').toUpperCase();
-    const country = /^[A-Z]{2}$/.test(countryCandidate) ? countryCandidate : 'TR';
-    const website = otherParts[3] || (otherParts[2] && !/^[A-Z]{2}$/.test(countryCandidate) ? otherParts[2] : '');
+    const country = /^[A-Z]{2}$/.test(countryCandidate) ? normalizeCountryCodes(countryCandidate)[0] : 'TR';
+    const rawWebsite =
+      otherParts[3] || (otherParts[2] && !/^[A-Z]{2}$/.test(countryCandidate) ? otherParts[2] : '');
+    const website = sanitizeHttpUrl(rawWebsite);
 
     const r = await dbRun(
       `INSERT OR IGNORE INTO leads (
@@ -1071,8 +1275,10 @@ app.get('/api/leads/export.csv', async (req, res) => {
   const clauses = [];
   const params = [];
   if (campaignId && campaignId !== 'all') {
+    const cid = parsePositiveInt(campaignId);
+    if (!cid) return res.status(400).json({ error: 'Geçersiz kampanya filtresi.' });
     clauses.push('l.campaign_id = ?');
-    params.push(Number(campaignId));
+    params.push(cid);
   }
   if (country && country !== 'all') {
     clauses.push('UPPER(l.country) = ?');
@@ -1105,9 +1311,9 @@ app.get('/api/leads/export.csv', async (req, res) => {
         r.source || '',
         r.quality_score || 0,
         r.status,
-        new Date(r.created_at).toLocaleString('tr-TR'),
+        new Date(r.created_at).toLocaleString('tr-TR', { timeZone: 'Europe/Istanbul' }),
       ]
-        .map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`)
+        .map(escapeCsvCell)
         .join(';')
     )
     .join('\n');
@@ -1118,7 +1324,11 @@ app.get('/api/leads/export.csv', async (req, res) => {
 });
 
 app.post('/api/leads/retry-failed', async (req, res) => {
-  const cid = req.body?.campaignId ? Number(req.body.campaignId) : null;
+  const rawCid = req.body?.campaignId;
+  const cid = rawCid !== undefined && rawCid !== null && rawCid !== '' ? parsePositiveInt(rawCid) : null;
+  if (rawCid !== undefined && rawCid !== null && rawCid !== '' && !cid) {
+    return res.status(400).json({ error: 'Geçersiz kampanya kimliği.' });
+  }
   let result;
   if (cid) {
     result = await dbRun(
@@ -1137,10 +1347,24 @@ app.post('/api/leads/retry-failed', async (req, res) => {
 app.post('/api/leads/bulk-action', async (req, res) => {
   const { ids, action, scheduled_for } = req.body || {};
   const validIds = Array.isArray(ids)
-    ? ids.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0)
+    ? ids.map((n) => parsePositiveInt(n)).filter(Boolean)
     : [];
   if (validIds.length === 0) {
     return res.status(400).json({ error: 'En az bir firma seçin.' });
+  }
+
+  const validActions = ['delete', 'schedule', 'reset_pending', 'unsubscribe'];
+  if (!validActions.includes(action)) {
+    return res.status(400).json({ error: 'Geçersiz toplu işlem türü.' });
+  }
+
+  let scheduleIso = null;
+  if (action === 'schedule') {
+    const parsed = parseOptionalIsoDate(scheduled_for);
+    if (!parsed.value || parsed.invalid) {
+      return res.status(400).json({ error: 'Toplu planlama için geçerli bir tarih ve saat seçin.' });
+    }
+    scheduleIso = parsed.value;
   }
 
   let affected = 0;
@@ -1148,17 +1372,16 @@ app.post('/api/leads/bulk-action', async (req, res) => {
     if (action === 'delete') {
       const r = await dbRun('DELETE FROM leads WHERE id = ?', id);
       affected += r.changes;
-    } else if (action === 'schedule' && scheduled_for) {
-      const iso = new Date(scheduled_for).toISOString();
+    } else if (action === 'schedule') {
       const r = await dbRun(
-        `UPDATE leads SET scheduled_for = ?, status = 'scheduled' WHERE id = ? AND status != 'sent'`,
-        iso,
+        `UPDATE leads SET scheduled_for = ?, status = 'scheduled' WHERE id = ? AND status NOT IN ('sent', 'unsubscribed')`,
+        scheduleIso,
         id
       );
       affected += r.changes;
     } else if (action === 'reset_pending') {
       const r = await dbRun(
-        `UPDATE leads SET status = 'pending', scheduled_for = NULL, error_message = NULL WHERE id = ? AND status != 'sent'`,
+        `UPDATE leads SET status = 'pending', scheduled_for = NULL, error_message = NULL WHERE id = ? AND status NOT IN ('sent', 'unsubscribed')`,
         id
       );
       affected += r.changes;
@@ -1183,26 +1406,37 @@ app.post('/api/leads/bulk-action', async (req, res) => {
 });
 
 app.put('/api/leads/:id', async (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Geçersiz kayıt kimliği.' });
   const existing = await dbGet('SELECT * FROM leads WHERE id = ?', id);
   if (!existing) return res.status(404).json({ error: 'Kayıt bulunamadı.' });
 
   const b = req.body || {};
-  const scheduledFor =
-    b.scheduled_for !== undefined ? b.scheduled_for || null : existing.scheduled_for;
-  let status = b.status !== undefined ? b.status : existing.status;
-  if (b.scheduled_for !== undefined && existing.status !== 'sent') {
+  const schedParsed = parseOptionalIsoDate(b.scheduled_for);
+  if (schedParsed.invalid) {
+    return res.status(400).json({ error: 'Geçersiz planlama tarihi formatı.' });
+  }
+
+  const scheduledFor = schedParsed.provided ? schedParsed.value : existing.scheduled_for;
+  const validLeadStatuses = ['pending', 'scheduled', 'sent', 'failed', 'unsubscribed', 'skipped'];
+  let status =
+    b.status !== undefined && validLeadStatuses.includes(b.status) ? b.status : existing.status;
+
+  if (schedParsed.provided && existing.status !== 'sent' && existing.status !== 'unsubscribed') {
     status = scheduledFor ? 'scheduled' : 'pending';
   }
+
+  const nextWebsite =
+    b.website !== undefined ? sanitizeHttpUrl(b.website) : existing.website;
 
   await dbRun(
     `UPDATE leads SET
       company_name = ?, city = ?, website = ?, phone = ?, scheduled_for = ?, status = ?
      WHERE id = ?`,
-    b.company_name !== undefined ? String(b.company_name).trim() : existing.company_name,
-    b.city !== undefined ? String(b.city).trim() : existing.city,
-    b.website !== undefined ? String(b.website).trim() : existing.website,
-    b.phone !== undefined ? String(b.phone).trim() : existing.phone,
+    b.company_name !== undefined ? String(b.company_name || '').trim() || existing.company_name : existing.company_name,
+    b.city !== undefined ? String(b.city || '').trim() : existing.city,
+    nextWebsite,
+    b.phone !== undefined ? String(b.phone || '').trim() : existing.phone,
     scheduledFor,
     status,
     id
@@ -1212,12 +1446,15 @@ app.put('/api/leads/:id', async (req, res) => {
 });
 
 app.delete('/api/leads/:id', async (req, res) => {
-  await dbRun('DELETE FROM leads WHERE id = ?', Number(req.params.id));
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Geçersiz kayıt kimliği.' });
+  await dbRun('DELETE FROM leads WHERE id = ?', id);
   res.json({ ok: true });
 });
 
 app.post('/api/leads/:id/send-now', async (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Geçersiz alıcı kimliği.' });
   const lead = await dbGet('SELECT * FROM leads WHERE id = ?', id);
   if (!lead) return res.status(404).json({ error: 'Alıcı bulunamadı.' });
   const campaign = await dbGet('SELECT * FROM campaigns WHERE id = ?', lead.campaign_id);
@@ -1228,7 +1465,8 @@ app.post('/api/leads/:id/send-now', async (req, res) => {
 });
 
 app.post('/api/leads/:id/unsubscribe', async (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Geçersiz alıcı kimliği.' });
   const lead = await dbGet('SELECT * FROM leads WHERE id = ?', id);
   if (!lead) return res.status(404).json({ error: 'Alıcı bulunamadı.' });
 
@@ -1259,10 +1497,15 @@ app.get('/api/schedule/slots', async (_req, res) => {
 
 app.post('/api/schedule/slots', async (req, res) => {
   const b = req.body || {};
-  const campaignId = Number(b.campaign_id || b.campaignId);
-  const runAt = String(b.run_at || b.runAt || '').trim();
-  if (!campaignId || !runAt || Number.isNaN(new Date(runAt).getTime())) {
+  const campaignId = parsePositiveInt(b.campaign_id || b.campaignId);
+  const runAtParsed = parseOptionalIsoDate(b.run_at || b.runAt);
+  if (!campaignId || !runAtParsed.value || runAtParsed.invalid) {
     return res.status(400).json({ error: 'Kampanya ve geçerli bir tarih/saat seçin.' });
+  }
+
+  const campaign = await dbGet('SELECT id FROM campaigns WHERE id = ?', campaignId);
+  if (!campaign) {
+    return res.status(404).json({ error: 'Seçilen kampanya bulunamadı.' });
   }
 
   const now = new Date().toISOString();
@@ -1271,7 +1514,7 @@ app.post('/api/schedule/slots', async (req, res) => {
       campaign_id, run_at, batch_size, spacing_seconds, note, status, created_at
     ) VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
     campaignId,
-    new Date(runAt).toISOString(),
+    runAtParsed.value,
     Math.max(1, Math.min(200, Number(b.batch_size) || 15)),
     Math.max(10, Math.min(3600, Number(b.spacing_seconds) || 30)),
     String(b.note || '').trim(),
@@ -1289,7 +1532,9 @@ app.post('/api/schedule/slots', async (req, res) => {
 });
 
 app.delete('/api/schedule/slots/:id', async (req, res) => {
-  await dbRun('DELETE FROM scheduled_slots WHERE id = ?', Number(req.params.id));
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Geçersiz takvim kaydı kimliği.' });
+  await dbRun('DELETE FROM scheduled_slots WHERE id = ?', id);
   res.json({ ok: true });
 });
 
@@ -1305,8 +1550,10 @@ app.get('/api/logs', async (req, res) => {
   const params = [];
 
   if (campaignId && campaignId !== 'all') {
+    const cid = parsePositiveInt(campaignId);
+    if (!cid) return res.status(400).json({ error: 'Geçersiz kampanya filtresi.' });
     clauses.push('campaign_id = ?');
-    params.push(Number(campaignId));
+    params.push(cid);
   }
   if (status && status !== 'all') {
     clauses.push('status = ?');
@@ -1333,7 +1580,7 @@ app.get('/api/logs/export.csv', async (_req, res) => {
     .map((r) =>
       [
         r.id,
-        new Date(r.sent_at).toLocaleString('tr-TR'),
+        new Date(r.sent_at).toLocaleString('tr-TR', { timeZone: 'Europe/Istanbul' }),
         r.campaign_name,
         r.company_name,
         r.recipient_email,
@@ -1341,7 +1588,7 @@ app.get('/api/logs/export.csv', async (_req, res) => {
         r.status,
         r.error_message || '',
       ]
-        .map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`)
+        .map(escapeCsvCell)
         .join(';')
     )
     .join('\n');
@@ -1390,9 +1637,11 @@ app.post('/api/settings/test-smtp', async (req, res) => {
 
 app.post('/api/settings/send-test', async (req, res) => {
   try {
+    const rawCid = req.body?.campaignId;
+    const cid = rawCid !== undefined && rawCid !== null && rawCid !== '' ? parsePositiveInt(rawCid) : null;
     const result = await sendTestEmail({
       toEmail: req.body?.toEmail,
-      campaignId: req.body?.campaignId ? Number(req.body.campaignId) : null,
+      campaignId: cid,
     });
     res.json(result);
   } catch (err) {
@@ -1422,8 +1671,10 @@ app.post('/api/suppression', async (req, res) => {
 });
 
 app.delete('/api/suppression/:email', async (req, res) => {
-  const email = decodeURIComponent(req.params.email).toLowerCase();
-  await dbRun('DELETE FROM suppression_list WHERE email = ?', email);
+  // Express already decodes req.params.email once; never double-decode!
+  const email = String(req.params.email || '').trim().toLowerCase();
+  if (!email) return res.status(400).json({ error: 'Geçersiz e-posta adresi.' });
+  await dbRun('DELETE FROM suppression_list WHERE LOWER(email) = ?', email);
   res.json({ ok: true });
 });
 
@@ -1445,10 +1696,17 @@ if (fs.existsSync(CLIENT_DIST)) {
   });
 }
 
-// Express 5 error handler
-app.use((err, _req, res, _next) => {
+// Express 5 error handler (respects 4xx status codes, checks headersSent, never leaks raw DB internals)
+app.use((err, _req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = Number(err?.status || err?.statusCode) || 500;
+  if (status >= 400 && status < 500) {
+    return res.status(status).json({
+      error: status === 400 ? 'Geçersiz istek verisi (JSON formatını kontrol edin).' : err?.message || 'İstek reddedildi.',
+    });
+  }
   console.error('Sunucu hatası:', err);
-  res.status(500).json({ error: err?.message || 'Beklenmeyen bir sunucu hatası oluştu.' });
+  res.status(500).json({ error: 'Beklenmeyen bir sunucu hatası oluştu.' });
 });
 
 await initDatabase();

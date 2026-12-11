@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import {
   api,
+  downloadAuthenticatedFile,
   type AppSettings,
   type AuthUser,
   type Campaign,
@@ -132,12 +133,28 @@ export function SettingsPage({
     });
   };
 
+  // Only send explicit SMTP & delivery fields so saving SMTP NEVER overwrites Keep-Alive or scheduler_enabled!
+  const buildSmtpPayload = (s: AppSettings): Partial<AppSettings> => ({
+    smtp_provider: s.smtp_provider,
+    smtp_host: s.smtp_host,
+    smtp_port: s.smtp_port,
+    smtp_secure: s.smtp_secure,
+    smtp_user: s.smtp_user,
+    smtp_pass: s.smtp_pass,
+    from_name: s.from_name,
+    from_email: s.from_email,
+    reply_to: s.reply_to,
+    global_daily_limit: s.global_daily_limit,
+    include_unsubscribe_footer: s.include_unsubscribe_footer,
+    unsubscribe_text: s.unsubscribe_text,
+  });
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settings) return;
     setSaving(true);
     try {
-      const res = await api.saveSettings(settings);
+      const res = await api.saveSettings(buildSmtpPayload(settings));
       setSettings(res.settings);
       onToast('SMTP ayarları AES-256-GCM ile şifrelenerek kaydedildi.');
       onRefresh();
@@ -199,9 +216,10 @@ export function SettingsPage({
     if (!settings) return;
     setTestingSmtp(true);
     try {
-      const saved = await api.saveSettings(settings);
+      const payload = buildSmtpPayload(settings);
+      const saved = await api.saveSettings(payload);
       setSettings(saved.settings);
-      const res = await api.testSmtp(settings);
+      const res = await api.testSmtp(payload);
       onToast(res.message);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'SMTP bağlantısı başarısız', 'err');
@@ -214,7 +232,7 @@ export function SettingsPage({
     if (!settings) return;
     setSendingTest(true);
     try {
-      const saved = await api.saveSettings(settings);
+      const saved = await api.saveSettings(buildSmtpPayload(settings));
       setSettings(saved.settings);
       const res = await api.sendTestEmail(testRecipient, campaigns[0]?.id || null);
       onToast(res.message);
@@ -576,14 +594,19 @@ export function SettingsPage({
                   Tüm kampanyalarını, bulduğun firmaları, takvim planlarını ve gönderim raporlarını
                   (şifreler hariç) tek dosyada indir.
                 </p>
-                <a
-                  href="/api/backup/export"
-                  download="rotamail-yedek.json"
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadAuthenticatedFile('/api/backup/export', 'rotamail-yedek.json').catch(
+                      (err) =>
+                        onToast(err instanceof Error ? err.message : 'Yedek indirilemedi', 'err')
+                    )
+                  }
                   className="btn-secondary w-full"
                 >
                   <Download size={14} />
                   JSON Yedeği İndir
-                </a>
+                </button>
               </div>
             </div>
         </div>

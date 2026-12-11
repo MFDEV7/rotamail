@@ -251,6 +251,18 @@ export function createRateLimiter({ windowMs, max, message, keyGenerator }) {
 
 const failedLoginTracker = new Map();
 
+// Periodic cleanup of expired brute-force entries to prevent memory leaks
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, entry] of failedLoginTracker.entries()) {
+    const expiredLock = entry.lockedUntil && entry.lockedUntil <= now;
+    const staleWindow = !entry.lockedUntil && now - entry.firstAt > 15 * 60 * 1000;
+    if (expiredLock || staleWindow) {
+      failedLoginTracker.delete(k);
+    }
+  }
+}, 5 * 60 * 1000).unref();
+
 export function checkLoginLockout(ip, email) {
   const key = `${ip}|${String(email || '').toLowerCase()}`;
   const entry = failedLoginTracker.get(key);
@@ -268,6 +280,10 @@ export function checkLoginLockout(ip, email) {
 export function recordFailedLogin(ip, email) {
   const key = `${ip}|${String(email || '').toLowerCase()}`;
   const now = Date.now();
+  if (failedLoginTracker.size > 5000 && !failedLoginTracker.has(key)) {
+    const firstKey = failedLoginTracker.keys().next().value;
+    if (firstKey) failedLoginTracker.delete(firstKey);
+  }
   const entry = failedLoginTracker.get(key) || { count: 0, firstAt: now, lockedUntil: 0 };
   if (now - entry.firstAt > 15 * 60 * 1000) {
     entry.count = 0;
@@ -284,28 +300,39 @@ export function clearFailedLogins(ip, email) {
   failedLoginTracker.delete(`${ip}|${String(email || '').toLowerCase()}`);
 }
 
-// --- SSRF Protection for Public Web Crawler ---
-function isPrivateIp(ip) {
-  if (!ip) return true;
+// --- SSRF Protection for Public Web Crawler & Keep-Alive ---
+function isPrivateIp(rawIp) {
+  if (!rawIp) return true;
+  const ip = String(rawIp).trim().replace(/^\[|\]$/g, '').split('%')[0];
   if (net.isIPv4(ip)) {
     const parts = ip.split('.').map(Number);
-    if (parts[0] === 10) return true;
-    if (parts[0] === 127) return true;
-    if (parts[0] === 0) return true;
+    if (parts[0] === 0 || parts[0] === 10 || parts[0] === 127) return true;
     if (parts[0] === 169 && parts[1] === 254) return true;
     if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
     if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 192 && parts[1] === 0 && parts[2] === 0) return true;
+    if (parts[0] === 198 && (parts[1] === 18 || parts[1] === 19)) return true;
     if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
     if (parts[0] >= 224) return true;
     return false;
   }
   if (net.isIPv6(ip)) {
     const lower = ip.toLowerCase();
-    if (lower === '::1' || lower === '::') return true;
-    if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
-    if (lower.startsWith('fe80:')) return true;
+    if (lower === '::1' || lower === '::' || /^0*:0*:0*:0*:0*:0*:0*:[01]$/.test(lower)) return true;
+    if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // fc00::/7 ULA
+    if (/^fe[89ab][0-9a-f]:/.test(lower)) return true; // fe80::/10 link-local
+    if (lower.startsWith('ff')) return true; // ff00::/8 multicast
     if (lower.startsWith('::ffff:')) {
-      return isPrivateIp(lower.replace('::ffff:', ''));
+      const mapped = lower.slice(7);
+      if (net.isIPv4(mapped)) return isPrivateIp(mapped);
+      const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(mapped);
+      if (hexMatch) {
+        const hi = parseInt(hexMatch[1], 16);
+        const lo = parseInt(hexMatch[2], 16);
+        const v4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+        return isPrivateIp(v4);
+      }
+      return true;
     }
     return false;
   }
@@ -316,8 +343,9 @@ export async function isSafePublicUrl(rawUrl) {
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-    const host = u.hostname.toLowerCase();
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     if (
+      !host ||
       host === 'localhost' ||
       host.endsWith('.local') ||
       host.endsWith('.internal') ||
@@ -337,4 +365,56 @@ export async function isSafePublicUrl(rawUrl) {
   } catch {
     return false;
   }
+}
+
+/**
+ * SSRF-safe fetch that validates the initial URL AND every 3xx redirect hop
+ * before following it (never blind `redirect: 'follow'`).
+ */
+export async function safeFetch(
+  initialUrl,
+  {
+    method = 'GET',
+    headers = {},
+    body,
+    signal,
+    maxRedirects = 5,
+    allowInitialLocal = false,
+    validateUrl = isSafePublicUrl,
+  } = {}
+) {
+  let currentUrl = initialUrl;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const skipCheck = hop === 0 && allowInitialLocal;
+    if (!skipCheck) {
+      const safe = await validateUrl(currentUrl);
+      if (!safe) {
+        throw new Error('Engellenen özel/yerel ağ adresi (SSRF koruması).');
+      }
+    }
+
+    const res = await fetch(currentUrl, {
+      method: hop === 0 ? method : method === 'POST' ? 'GET' : method,
+      headers,
+      body: hop === 0 ? body : undefined,
+      signal,
+      redirect: 'manual',
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      res.body?.cancel?.().catch(() => {});
+      if (!location) return res;
+      if (hop === maxRedirects) {
+        throw new Error('Çok fazla yönlendirme (redirect limiti aşıldı).');
+      }
+      currentUrl = new URL(location, currentUrl).href;
+      continue;
+    }
+
+    return res;
+  }
+
+  throw new Error('Yönlendirme limiti aşıldı.');
 }

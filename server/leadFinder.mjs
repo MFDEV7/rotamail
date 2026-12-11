@@ -1,7 +1,7 @@
 import dns from 'node:dns/promises';
 import * as cheerio from 'cheerio';
 import { dbAll, dbGet, dbRun } from './db.mjs';
-import { isSafePublicUrl } from './security.mjs';
+import { isSafePublicUrl, safeFetch } from './security.mjs';
 import {
   COUNTRIES,
   COUNTRY_BY_CODE,
@@ -207,31 +207,31 @@ function isSkippedWebHost(hostname) {
   return false;
 }
 
-export function isValidBusinessEmail(raw) {
-  if (!raw) return false;
+export function normalizeBusinessEmail(raw) {
+  if (!raw) return null;
   const email = String(raw)
     .trim()
     .toLowerCase()
     .replace(/^mailto:/i, '')
     .split('?')[0]
     .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '');
-  if (email.length < 6 || email.length > 120) return false;
-  if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,12}$/.test(email)) return false;
+  if (email.length < 6 || email.length > 120) return null;
+  if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,12}$/.test(email)) return null;
 
   const [local, domain] = email.split('@');
-  if (!local || !domain) return false;
+  if (!local || !domain) return null;
   if (/\.(png|jpg|jpeg|gif|svg|webp|ico|css|js|woff|woff2|pdf|zip|mp4|xml|json|map)$/i.test(email)) {
-    return false;
+    return null;
   }
-  if (/^[0-9a-f]{24,}$/.test(local)) return false;
-  if (/^\d{6,}$/.test(local)) return false;
+  if (/^[0-9a-f]{24,}$/.test(local)) return null;
+  if (/^\d{6,}$/.test(local)) return null;
   if (/^\d{2,}(info|contact|kontakt|sales|satis|iletisim|mail|office|hello|export|import|logistics|lojistik|operasyon|operations)/i.test(local)) {
-    return false;
+    return null;
   }
-  if (local === 'hasebe' || local.endsWith('muhasebe')) return false;
-  if (BLOCKED_EMAIL_DOMAINS.has(domain)) return false;
+  if (local === 'hasebe' || local.endsWith('muhasebe')) return null;
+  if (BLOCKED_EMAIL_DOMAINS.has(domain)) return null;
   for (const blocked of BLOCKED_EMAIL_DOMAINS) {
-    if (domain.endsWith(`.${blocked}`)) return false;
+    if (domain.endsWith(`.${blocked}`)) return null;
   }
   for (const prefix of BLOCKED_EMAIL_PREFIXES) {
     if (
@@ -240,10 +240,14 @@ export function isValidBusinessEmail(raw) {
       local.startsWith(`${prefix}_`) ||
       local.startsWith(`${prefix}-`)
     ) {
-      return false;
+      return null;
     }
   }
-  return true;
+  return email;
+}
+
+export function isValidBusinessEmail(raw) {
+  return Boolean(normalizeBusinessEmail(raw));
 }
 
 const mxCache = new Map();
@@ -305,12 +309,8 @@ function extractContactsFromHtml(html) {
     $('a[href^="mailto:"]').each((_, el) => {
       const href = $(el).attr('href') || '';
       try {
-        const cleaned = decodeURIComponent(href)
-          .replace(/^mailto:/i, '')
-          .split('?')[0]
-          .trim()
-          .toLowerCase();
-        if (isValidBusinessEmail(cleaned)) emails.add(cleaned);
+        const cleaned = normalizeBusinessEmail(decodeURIComponent(href));
+        if (cleaned) emails.add(cleaned);
       } catch {
         // ignore malformed URI encoding
       }
@@ -328,7 +328,8 @@ function extractContactsFromHtml(html) {
       const jsonEmails = rawJson.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,12}/g);
       if (jsonEmails) {
         for (const e of jsonEmails) {
-          if (isValidBusinessEmail(e)) emails.add(e.toLowerCase());
+          const cleaned = normalizeBusinessEmail(e);
+          if (cleaned) emails.add(cleaned);
         }
       }
       if (!phone) {
@@ -345,14 +346,16 @@ function extractContactsFromHtml(html) {
     const regex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,12}/g;
     let m;
     while ((m = regex.exec(text)) !== null) {
-      if (isValidBusinessEmail(m[0])) emails.add(m[0].toLowerCase());
+      const cleaned = normalizeBusinessEmail(m[0]);
+      if (cleaned) emails.add(cleaned);
     }
 
     const obfRegex =
       /([a-zA-Z0-9._%+-]+)\s*(?:\[at\]|\(at\)|\sat\s)\s*([a-zA-Z0-9.-]+)\s*(?:\[dot\]|\(dot\)|\sdot\s|\.)\s*([a-zA-Z]{2,10})/gi;
     while ((m = obfRegex.exec(text)) !== null) {
       const assembled = `${m[1]}@${m[2]}.${m[3]}`.toLowerCase();
-      if (isValidBusinessEmail(assembled)) emails.add(assembled);
+      const cleaned = normalizeBusinessEmail(assembled);
+      if (cleaned) emails.add(cleaned);
     }
   } catch {
     // fallback below
@@ -362,7 +365,8 @@ function extractContactsFromHtml(html) {
   const rawRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,12}/g;
   let m;
   while ((m = rawRegex.exec(html)) !== null) {
-    if (isValidBusinessEmail(m[0])) emails.add(m[0].toLowerCase());
+    const cleaned = normalizeBusinessEmail(m[0]);
+    if (cleaned) emails.add(cleaned);
   }
 
   return { emails: Array.from(emails), phone };
@@ -372,29 +376,55 @@ const safeHostCache = new Map();
 
 async function isSafePublicUrlCached(url) {
   try {
-    const host = new URL(url).hostname.toLowerCase();
-    if (safeHostCache.has(host)) return safeHostCache.get(host);
+    const u = new URL(url);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const key = `${u.protocol}//${u.hostname.toLowerCase()}`;
+    if (safeHostCache.has(key)) return safeHostCache.get(key);
     const ok = await isSafePublicUrl(url);
     if (safeHostCache.size > 4000) safeHostCache.clear();
-    safeHostCache.set(host, ok);
+    safeHostCache.set(key, ok);
     return ok;
   } catch {
     return false;
   }
 }
 
-// Keeps AbortController active through BOTH headers AND full response body read (zero hung sockets!)
-async function fetchTextWithTimeout(url, timeoutMs = 5500, maxChars = 450_000, headers = {}) {
-  const safe = await isSafePublicUrlCached(url);
-  if (!safe) {
-    throw new Error('Engellenen özel/yerel ağ adresi (SSRF koruması).');
+async function readResponseTextCapped(res, maxBytes) {
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const t = await res.text();
+    return t.slice(0, maxBytes);
   }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  let totalBytes = 0;
+  let result = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      result += decoder.decode(value, { stream: true });
+      if (totalBytes >= maxBytes) {
+        reader.cancel().catch(() => {});
+        break;
+      }
+    }
+    result += decoder.decode();
+    return result.slice(0, maxBytes);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+// SSRF-safe (validates EVERY redirect hop) + streaming byte-capped body read (zero OOM / zero hung sockets!)
+async function fetchTextWithTimeout(url, timeoutMs = 5500, maxBytes = 450_000, headers = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
+    const res = await safeFetch(url, {
       signal: controller.signal,
-      redirect: 'follow',
+      maxRedirects: 4,
+      validateUrl: isSafePublicUrlCached,
       headers: {
         'User-Agent': USER_AGENT,
         Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
@@ -403,7 +433,11 @@ async function fetchTextWithTimeout(url, timeoutMs = 5500, maxChars = 450_000, h
       },
     });
     const contentType = res.headers.get('content-type') || '';
-    const text = res.ok ? (await res.text()).slice(0, maxChars) : '';
+    if (!res.ok || (!contentType.includes('text/html') && !contentType.includes('text/plain') && !contentType.includes('xhtml'))) {
+      res.body?.cancel?.().catch(() => {});
+      return { ok: res.ok, status: res.status, contentType, text: '' };
+    }
+    const text = await readResponseTextCapped(res, maxBytes);
     return { ok: res.ok, status: res.status, contentType, text };
   } finally {
     clearTimeout(timer);
@@ -411,24 +445,25 @@ async function fetchTextWithTimeout(url, timeoutMs = 5500, maxChars = 450_000, h
 }
 
 async function fetchJsonWithTimeout(url, timeoutMs = 11000, headers = {}) {
-  const safe = await isSafePublicUrlCached(url);
-  if (!safe) {
-    throw new Error('Engellenen özel/yerel ağ adresi (SSRF koruması).');
-  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
+    const res = await safeFetch(url, {
       signal: controller.signal,
-      redirect: 'follow',
+      maxRedirects: 3,
+      validateUrl: isSafePublicUrlCached,
       headers: {
         'User-Agent': USER_AGENT,
         Accept: 'application/json',
         ...headers,
       },
     });
-    if (!res.ok) return { ok: false, status: res.status, data: null };
-    const data = await res.json();
+    if (!res.ok) {
+      res.body?.cancel?.().catch(() => {});
+      return { ok: false, status: res.status, data: null };
+    }
+    const raw = await readResponseTextCapped(res, 2_500_000);
+    const data = JSON.parse(raw);
     return { ok: true, status: res.status, data };
   } finally {
     clearTimeout(timer);
@@ -642,15 +677,19 @@ SELECT DISTINCT ?itemLabel ?website ?hqLabel WHERE {
   }
 
   if (queries.length === 0) {
-    const kw = escapeOverpassRegex(keywordsList[0] || '').replace(/"/g, '');
-    if (!kw || kw.length < 3) return [];
+    const rawKw = String(keywordsList[0] || '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/"/g, '')
+      .trim();
+    if (rawKw.length < 3) return [];
+    const sparqlRegexKw = escapeOverpassRegex(rawKw).replace(/\\/g, '\\\\');
     queries.push(`
 SELECT DISTINCT ?itemLabel ?website ?hqLabel WHERE {
   ?item wdt:P17 wd:${countryMeta.wikidataQid} ;
         wdt:P31/wdt:P279* wd:Q4830453 ;
         wdt:P856 ?website ;
         rdfs:label ?lbl .
-  FILTER(REGEX(?lbl, "${kw}", "i"))
+  FILTER(REGEX(?lbl, "${sparqlRegexKw}", "i"))
   OPTIONAL { ?item wdt:P159 ?hq . }
   SERVICE wikibase:label { bd:serviceParam wikibase:language "en,tr,de,fr,es". }
 } LIMIT 50 OFFSET ${offset}`);
@@ -724,7 +763,7 @@ function mapOverpassElements(elements, fallbackCity, countryCode, lang) {
       return {
         company_name: name.trim(),
         website,
-        directEmail: isValidBusinessEmail(directEmail) ? directEmail : '',
+        directEmail: normalizeBusinessEmail(directEmail) || '',
         phone: phone.trim(),
         city: tags['addr:city'] || fallbackCity || '',
         country: countryCode,
@@ -796,7 +835,7 @@ async function queryNominatimGlobal({ keyword, city, countryCode }) {
         return {
           company_name: name.trim(),
           website,
-          directEmail: isValidBusinessEmail(directEmail) ? directEmail : '',
+          directEmail: normalizeBusinessEmail(directEmail) || '',
           phone: phone.trim(),
           city: foundCity,
           country: countryCode,
@@ -941,7 +980,7 @@ export function createInitialDiscoveryState({ campaignId, countryCodes, stage })
     sources: { wikidata: 0, overpass: 0, nominatim: 0, web: 0 },
     recentLogs: [
       {
-        time: new Date().toLocaleTimeString('tr-TR'),
+        time: new Date().toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul' }),
         message: `${codes.length} ülke için küresel keşif kuyruğa alındı...`,
       },
     ],
@@ -1028,7 +1067,10 @@ async function executeDiscovery({
 
   const pushLog = (msg) => {
     progress.recentLogs = [
-      { time: new Date().toLocaleTimeString('tr-TR'), message: msg },
+      {
+        time: new Date().toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul' }),
+        message: msg,
+      },
       ...(Array.isArray(progress.recentLogs) ? progress.recentLogs : []),
     ].slice(0, 80);
   };
@@ -1305,9 +1347,10 @@ async function executeDiscovery({
     const CONCURRENCY = 10;
     const emailsPerCompany = multiEmailPerCompany ? 3 : 1;
     let index = 0;
+    let reservedLeads = 0;
 
     async function worker() {
-      while (!isStopped() && index < candidates.length && progress.leadsAdded < maxLeads) {
+      while (!isStopped() && index < candidates.length && reservedLeads < maxLeads) {
         const current = candidates[index++];
         if (!current) break;
 
@@ -1338,10 +1381,9 @@ async function executeDiscovery({
             }
           }
 
-          foundEmails = Array.from(new Set(foundEmails))
-            .map((e) => String(e || '').trim().toLowerCase())
-            .filter((e) => isValidBusinessEmail(e))
-            .slice(0, emailsPerCompany);
+          foundEmails = Array.from(
+            new Set(foundEmails.map((e) => normalizeBusinessEmail(e)).filter(Boolean))
+          ).slice(0, emailsPerCompany);
 
           if (foundEmails.length === 0) {
             progress.invalidSkipped++;
@@ -1356,53 +1398,62 @@ async function executeDiscovery({
           }
 
           for (const normalizedEmail of foundEmails) {
-            if (isStopped() || progress.leadsAdded >= maxLeads) break;
+            if (isStopped() || reservedLeads >= maxLeads) break;
 
             if (knownEmails.has(normalizedEmail)) {
               progress.duplicatesSkipped++;
               continue;
             }
 
-            const mxOk = await verifyEmailMx(normalizedEmail);
-            if (!mxOk) {
-              progress.invalidSkipped++;
-              continue;
-            }
-
-            // Optimistically mark to avoid concurrent duplicate inserts across workers
+            // Optimistically reserve lead slot + email before async MX/DB calls so concurrent workers never exceed maxLeads
             knownEmails.add(normalizedEmail);
+            reservedLeads++;
 
-            const score = computeLeadScore({
-              email: normalizedEmail,
-              siteHostname: hostname,
-              mxVerified: true,
-              phone,
-              website: current.website,
-            });
+            let inserted = false;
+            try {
+              const mxOk = await verifyEmailMx(normalizedEmail);
+              if (!mxOk) {
+                progress.invalidSkipped++;
+                continue;
+              }
 
-            const res = await dbRun(
-              `INSERT OR IGNORE INTO leads (
-                campaign_id, company_name, email, website, phone, city, country, sector,
-                source, mx_verified, quality_score, status, created_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'pending', ?)`,
-              campaignId,
-              current.company_name,
-              normalizedEmail,
-              current.website || '',
-              phone,
-              current.city || '',
-              current.country || countryCodes[0],
-              campaign.sector || keywordList[0],
-              source,
-              score,
-              new Date().toISOString()
-            );
+              const score = computeLeadScore({
+                email: normalizedEmail,
+                siteHostname: hostname,
+                mxVerified: true,
+                phone,
+                website: current.website,
+              });
 
-            if (res.changes > 0) {
-              progress.leadsAdded++;
-              pushLog(`✓ [${current.country}] ${current.company_name} → ${normalizedEmail} (Skor: ${score})`);
-            } else {
-              progress.duplicatesSkipped++;
+              const res = await dbRun(
+                `INSERT OR IGNORE INTO leads (
+                  campaign_id, company_name, email, website, phone, city, country, sector,
+                  source, mx_verified, quality_score, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'pending', ?)`,
+                campaignId,
+                current.company_name,
+                normalizedEmail,
+                current.website || '',
+                phone,
+                current.city || '',
+                current.country || countryCodes[0],
+                campaign.sector || keywordList[0],
+                source,
+                score,
+                new Date().toISOString()
+              );
+
+              if (res.changes > 0) {
+                inserted = true;
+                progress.leadsAdded++;
+                pushLog(`✓ [${current.country}] ${current.company_name} → ${normalizedEmail} (Skor: ${score})`);
+              } else {
+                progress.duplicatesSkipped++;
+              }
+            } finally {
+              if (!inserted) {
+                reservedLeads = Math.max(progress.leadsAdded, reservedLeads - 1);
+              }
             }
           }
         } catch {
@@ -1467,6 +1518,12 @@ async function executeDiscovery({
         runId
       ).catch(() => {});
     }
+    await dbRun(
+      `UPDATE campaigns SET last_discovery_at = ?, updated_at = ? WHERE id = ?`,
+      finishedAt,
+      finishedAt,
+      campaignId
+    ).catch(() => {});
     return progress;
   } finally {
     cancelTokens.delete(campaignId);
@@ -1482,7 +1539,13 @@ export async function runLeadDiscovery({
   maxLeads = 40,
   multiEmailPerCompany = true,
 }) {
-  const campaign = await dbGet('SELECT * FROM campaigns WHERE id = ?', campaignId);
+  const cid = Number(campaignId);
+  const existing = activeDiscoveryState.get(cid);
+  if (existing && existing.status === 'running') {
+    return existing;
+  }
+
+  const campaign = await dbGet('SELECT * FROM campaigns WHERE id = ?', cid);
   if (!campaign) {
     throw new Error('Kampanya bulunamadı.');
   }

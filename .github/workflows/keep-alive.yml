@@ -10,10 +10,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Wake Render & Run Scheduler Tick
-        if: ${{ secrets.ROTAMAIL_URL != '' }}
+        env:
+          ROTAMAIL_URL: ${{ secrets.ROTAMAIL_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
-          if [ -n "${{ secrets.CRON_SECRET }}" ]; then
-            curl -fsS -H "x-cron-secret: ${{ secrets.CRON_SECRET }}" "${{ secrets.ROTAMAIL_URL }}/api/cron/tick" || true
+          if [ -z "$ROTAMAIL_URL" ]; then
+            echo "ROTAMAIL_URL secret tanimli degil; atlandi."
+            exit 0
+          fi
+          BASE="${ROTAMAIL_URL%/}"
+          if [ -n "$CRON_SECRET" ]; then
+            curl -fsS -H "x-cron-secret: $CRON_SECRET" "$BASE/api/cron/tick" || true
           else
-            curl -fsS "${{ secrets.ROTAMAIL_URL }}/api/ping?source=external" || true
+            curl -fsS "$BASE/api/ping?source=external" || true
           fi

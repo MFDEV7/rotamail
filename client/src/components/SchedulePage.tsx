@@ -76,10 +76,20 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
   }, []);
 
   useEffect(() => {
-    if (!selectedCampaignId && campaigns.length > 0) {
-      setSelectedCampaignId(campaigns[0].id);
-      setSlotForm((prev) => ({ ...prev, campaign_id: campaigns[0].id }));
+    if (campaigns.length === 0) {
+      setSelectedCampaignId(0);
+      setSlotForm((prev) => ({ ...prev, campaign_id: 0 }));
+      return;
     }
+    if (!selectedCampaignId || !campaigns.some((c) => c.id === selectedCampaignId)) {
+      hydratedCampIdRef.current = 0;
+      setSelectedCampaignId(campaigns[0].id);
+    }
+    setSlotForm((prev) =>
+      !prev.campaign_id || !campaigns.some((c) => c.id === prev.campaign_id)
+        ? { ...prev, campaign_id: campaigns[0].id }
+        : prev
+    );
   }, [campaigns, selectedCampaignId]);
 
   // Only hydrate drip form when switching selected campaign (never overwrite unsaved edits on 15s polling)
@@ -119,8 +129,13 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
         spacing_seconds: Number(slotForm.spacing_seconds),
         note: slotForm.note,
       });
+      const slotCamp = campaigns.find((c) => c.id === Number(slotForm.campaign_id));
       setSlotForm((prev) => ({ ...prev, note: '' }));
-      onToast('Belirli tarih ve saat gönderim oturumu takvime eklendi.');
+      onToast(
+        slotCamp && slotCamp.status !== 'active'
+          ? 'Takvim oturumu eklendi. Not: Gönderimin başlaması için bu kampanyayı aktif etmelisin.'
+          : 'Belirli tarih ve saat gönderim oturumu takvime eklendi.'
+      );
       loadSlots();
       onRefresh();
     } catch (err) {

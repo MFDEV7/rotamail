@@ -9,6 +9,7 @@ RUN npm run build
 # Stage 2: Production Node 24 server (Turso @libsql/client + native node:sqlite)
 FROM node:24-slim AS runtime
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata && rm -rf /var/lib/apt/lists/*
 ENV NODE_ENV=production
 ENV TZ=Europe/Istanbul
 ENV PORT=3847

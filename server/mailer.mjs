@@ -40,6 +40,7 @@ export function renderTemplate(template, vars) {
     gonderen_adi: vars.sender_name || 'Ekibimiz',
     website: vars.website || '',
     tarih: new Date().toLocaleDateString('tr-TR', {
+      timeZone: 'Europe/Istanbul',
       day: '2-digit',
       month: 'long',
       year: 'numeric',
@@ -105,6 +106,14 @@ function createTransporter(cfg) {
   });
 }
 
+const inFlightDispatches = new Set();
+
+function buildFromAddress(settings) {
+  const fromEmail = String(settings.from_email || settings.smtp_user || '').trim();
+  const cleanName = String(settings.from_name || '').replace(/[\r\n]+/g, ' ').trim();
+  return cleanName ? { name: cleanName, address: fromEmail } : fromEmail;
+}
+
 export async function verifySmtpConnection(override = null) {
   const cleaned = { ...(override || {}) };
   if (!cleaned.smtp_pass) {
@@ -115,8 +124,12 @@ export async function verifySmtpConnection(override = null) {
     throw new Error('SMTP sunucusu, kullanıcı adı ve şifre (veya Uygulama Şifresi) gerekli.');
   }
   const transporter = createTransporter(settings);
-  await transporter.verify();
-  return { ok: true, message: `${settings.smtp_host}:${settings.smtp_port} bağlantısı doğrulandı.` };
+  try {
+    await transporter.verify();
+    return { ok: true, message: `${settings.smtp_host}:${settings.smtp_port} bağlantısı doğrulandı.` };
+  } finally {
+    transporter.close();
+  }
 }
 
 export async function sendTestEmail({ toEmail, campaignId = null }) {
@@ -133,8 +146,9 @@ export async function sendTestEmail({ toEmail, campaignId = null }) {
     const camp = await dbGet('SELECT * FROM campaigns WHERE id = ?', campaignId);
     if (camp) {
       const vars = {
-        company_name: camp.company_name || 'Alıcı Firma',
+        company_name: 'Örnek Alıcı Firma',
         city: (camp.cities || 'İstanbul').split(',')[0]?.trim() || 'İstanbul',
+        country: (camp.countries || 'TR').split(',')[0]?.trim() || 'TR',
         sector: camp.sector,
         sender_name: camp.company_name || settings.from_name || settings.smtp_user,
         website: '',
@@ -151,23 +165,26 @@ export async function sendTestEmail({ toEmail, campaignId = null }) {
   }
 
   const transporter = createTransporter(settings);
-  const fromEmail = settings.from_email || settings.smtp_user;
-  const fromHeader = settings.from_name ? `"${settings.from_name}" <${fromEmail}>` : fromEmail;
+  const fromEmail = String(settings.from_email || settings.smtp_user).trim();
 
-  const info = await transporter.sendMail({
-    from: fromHeader,
-    to: toEmail.trim(),
-    replyTo: settings.reply_to || fromEmail,
-    subject,
-    text: plain,
-    html,
-  });
+  try {
+    const info = await transporter.sendMail({
+      from: buildFromAddress(settings),
+      to: toEmail.trim(),
+      replyTo: settings.reply_to || fromEmail,
+      subject,
+      text: plain,
+      html,
+    });
 
-  return {
-    ok: true,
-    messageId: info.messageId,
-    message: `Test e-postası ${toEmail} adresine başarıyla gönderildi.`,
-  };
+    return {
+      ok: true,
+      messageId: info.messageId,
+      message: `Test e-postası ${toEmail} adresine başarıyla gönderildi.`,
+    };
+  } finally {
+    transporter.close();
+  }
 }
 
 export async function dispatchEmailToLead({ campaign, lead }) {
@@ -175,121 +192,158 @@ export async function dispatchEmailToLead({ campaign, lead }) {
   const now = new Date().toISOString();
   const recipientEmail = String(lead.email || '').trim().toLowerCase();
 
-  if (await isEmailSuppressed(recipientEmail)) {
-    await dbRun(`UPDATE leads SET status = 'unsubscribed' WHERE id = ?`, lead.id);
-    await dbRun(
-      `INSERT INTO dispatch_logs (
-        campaign_id, campaign_name, lead_id, company_name, recipient_email,
-        subject, body_preview, status, mode, error_message, sent_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'skipped', 'live', ?, ?)`,
-      campaign.id,
-      campaign.name,
-      lead.id,
-      lead.company_name,
-      recipientEmail,
-      campaign.subject,
-      'Kara listede olduğu için atlandı.',
-      'Kara listede',
-      now
-    );
-    return { status: 'skipped', reason: 'Kara listede' };
+  const leadLockKey = `lead:${lead.id}`;
+  const dedupeLockKey = campaign.single_send_only
+    ? `camp:${campaign.id}:${recipientEmail}`
+    : null;
+
+  if (inFlightDispatches.has(leadLockKey) || (dedupeLockKey && inFlightDispatches.has(dedupeLockKey))) {
+    return { status: 'skipped', reason: 'Bu alıcıya gönderim zaten devam ediyor' };
   }
 
-  if (campaign.single_send_only && (await hasEverBeenSent(recipientEmail, campaign.id))) {
-    await dbRun(
-      `UPDATE leads SET status = 'skipped', error_message = ? WHERE id = ?`,
-      'Tek seferlik kuralı: Daha önce gönderildi',
-      lead.id
-    );
-    return { status: 'skipped', reason: 'Daha önce gönderildi (tek seferlik kuralı)' };
-  }
+  inFlightDispatches.add(leadLockKey);
+  if (dedupeLockKey) inFlightDispatches.add(dedupeLockKey);
 
-  const vars = {
-    company_name: lead.company_name,
-    city: lead.city || (campaign.cities || '').split(',')[0]?.trim() || '',
-    country: lead.country || 'TR',
-    sector: lead.sector || campaign.sector,
-    sender_name: campaign.company_name || settings.from_name || settings.smtp_user,
-    website: lead.website || '',
-  };
-
-  const renderedSubject = renderTemplate(campaign.subject, vars);
-  const renderedBody = renderTemplate(campaign.body_text, vars);
-  const { plain, html } = buildEmailBodies(renderedBody, settings);
+  let claimed = false;
 
   try {
-    if (!settings.smtp_host || !settings.smtp_user || !settings.smtp_pass) {
-      throw new Error('Gönderim için önce Ayarlar → SMTP sekmesinden e-posta hesabını bağla.');
+    if (await isEmailSuppressed(recipientEmail)) {
+      await dbRun(`UPDATE leads SET status = 'unsubscribed' WHERE id = ?`, lead.id);
+      await dbRun(
+        `INSERT INTO dispatch_logs (
+          campaign_id, campaign_name, lead_id, company_name, recipient_email,
+          subject, body_preview, status, mode, error_message, sent_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'skipped', 'live', ?, ?)`,
+        campaign.id,
+        campaign.name,
+        lead.id,
+        lead.company_name,
+        recipientEmail,
+        campaign.subject,
+        'Kara listede olduğu için atlandı.',
+        'Kara listede',
+        now
+      );
+      return { status: 'skipped', reason: 'Kara listede' };
     }
 
-    const transporter = createTransporter(settings);
-    const fromEmail = settings.from_email || settings.smtp_user;
-    const fromHeader = settings.from_name
-      ? `"${settings.from_name}" <${fromEmail}>`
-      : fromEmail;
+    if (campaign.single_send_only && (await hasEverBeenSent(recipientEmail, campaign.id))) {
+      await dbRun(
+        `UPDATE leads SET status = 'skipped', error_message = ? WHERE id = ?`,
+        'Tek seferlik kuralı: Daha önce gönderildi',
+        lead.id
+      );
+      return { status: 'skipped', reason: 'Daha önce gönderildi (tek seferlik kuralı)' };
+    }
 
-    const info = await transporter.sendMail({
-      from: fromHeader,
-      to: recipientEmail,
-      replyTo: settings.reply_to || fromEmail,
-      subject: renderedSubject,
-      text: plain,
-      html,
-      headers: {
-        'X-Auto-Response-Suppress': 'OOF, AutoReply',
-      },
-    });
-
-    await dbRun(
-      `UPDATE leads SET status = 'sent', sent_at = ?, error_message = NULL WHERE id = ?`,
-      now,
+    // Atomic SQL claim so concurrent requests / scheduler ticks can never dispatch duplicates
+    const claimRes = await dbRun(
+      `UPDATE leads SET status = 'sending'
+       WHERE id = ? AND status IN ('pending', 'scheduled', 'failed')`,
       lead.id
     );
-    await dbRun(
-      `UPDATE campaigns SET last_sent_at = ?, updated_at = ? WHERE id = ?`,
-      now,
-      now,
-      campaign.id
-    );
-    await dbRun(
-      `INSERT INTO dispatch_logs (
-        campaign_id, campaign_name, lead_id, company_name, recipient_email,
-        subject, body_preview, status, mode, message_id, sent_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'sent', 'live', ?, ?)`,
-      campaign.id,
-      campaign.name,
-      lead.id,
-      lead.company_name,
-      recipientEmail,
-      renderedSubject,
-      plain.slice(0, 1200),
-      info.messageId || '',
-      now
-    );
+    if (claimRes.changes === 0) {
+      return { status: 'skipped', reason: 'Alıcı zaten gönderildi veya işleniyor' };
+    }
+    claimed = true;
 
-    return { status: 'sent', mode: 'live', messageId: info.messageId };
+    const vars = {
+      company_name: lead.company_name,
+      city: lead.city || (campaign.cities || '').split(',')[0]?.trim() || '',
+      country: lead.country || 'TR',
+      sector: lead.sector || campaign.sector,
+      sender_name: campaign.company_name || settings.from_name || settings.smtp_user,
+      website: lead.website || '',
+    };
+
+    const renderedSubject = renderTemplate(campaign.subject, vars);
+    const renderedBody = renderTemplate(campaign.body_text, vars);
+    const { plain, html } = buildEmailBodies(renderedBody, settings);
+
+    let transporter = null;
+    try {
+      if (!settings.smtp_host || !settings.smtp_user || !settings.smtp_pass) {
+        throw new Error('Gönderim için önce Ayarlar → SMTP sekmesinden e-posta hesabını bağla.');
+      }
+
+      transporter = createTransporter(settings);
+      const fromEmail = String(settings.from_email || settings.smtp_user).trim();
+
+      const info = await transporter.sendMail({
+        from: buildFromAddress(settings),
+        to: recipientEmail,
+        replyTo: settings.reply_to || fromEmail,
+        subject: renderedSubject,
+        text: plain,
+        html,
+        headers: {
+          'X-Auto-Response-Suppress': 'OOF, AutoReply',
+        },
+      });
+
+      await dbRun(
+        `UPDATE leads SET status = 'sent', sent_at = ?, error_message = NULL WHERE id = ?`,
+        now,
+        lead.id
+      );
+      await dbRun(
+        `UPDATE campaigns SET last_sent_at = ?, updated_at = ? WHERE id = ?`,
+        now,
+        now,
+        campaign.id
+      );
+      await dbRun(
+        `INSERT INTO dispatch_logs (
+          campaign_id, campaign_name, lead_id, company_name, recipient_email,
+          subject, body_preview, status, mode, message_id, sent_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'sent', 'live', ?, ?)`,
+        campaign.id,
+        campaign.name,
+        lead.id,
+        lead.company_name,
+        recipientEmail,
+        renderedSubject,
+        plain.slice(0, 1200),
+        info.messageId || '',
+        now
+      );
+
+      return { status: 'sent', mode: 'live', messageId: info.messageId };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      await dbRun(
+        `UPDATE leads SET status = 'failed', error_message = ? WHERE id = ?`,
+        errMsg,
+        lead.id
+      );
+      await dbRun(
+        `INSERT INTO dispatch_logs (
+          campaign_id, campaign_name, lead_id, company_name, recipient_email,
+          subject, body_preview, status, mode, error_message, sent_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'failed', 'live', ?, ?)`,
+        campaign.id,
+        campaign.name,
+        lead.id,
+        lead.company_name,
+        recipientEmail,
+        renderedSubject,
+        plain.slice(0, 1200),
+        errMsg,
+        now
+      );
+      return { status: 'failed', mode: 'live', error: errMsg };
+    } finally {
+      transporter?.close();
+    }
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err);
-    await dbRun(
-      `UPDATE leads SET status = 'failed', error_message = ? WHERE id = ?`,
-      errMsg,
-      lead.id
-    );
-    await dbRun(
-      `INSERT INTO dispatch_logs (
-        campaign_id, campaign_name, lead_id, company_name, recipient_email,
-        subject, body_preview, status, mode, error_message, sent_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'failed', 'live', ?, ?)`,
-      campaign.id,
-      campaign.name,
-      lead.id,
-      lead.company_name,
-      recipientEmail,
-      renderedSubject,
-      plain.slice(0, 1200),
-      errMsg,
-      now
-    );
-    return { status: 'failed', mode: 'live', error: errMsg };
+    if (claimed) {
+      await dbRun(`UPDATE leads SET status = 'pending' WHERE id = ? AND status = 'sending'`, lead.id).catch(
+        () => {}
+      );
+    }
+    throw err;
+  } finally {
+    inFlightDispatches.delete(leadLockKey);
+    if (dedupeLockKey) inFlightDispatches.delete(dedupeLockKey);
   }
 }

@@ -31,6 +31,7 @@ export default function App() {
   });
 
   const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [authError, setAuthError] = useState<string>('');
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -42,6 +43,20 @@ export default function App() {
     localStorage.setItem('rotamail-theme', dark ? 'dark' : 'light');
   }, [dark]);
 
+  // Keep tab in sync with browser / mobile back-forward hash navigation
+  useEffect(() => {
+    const onHashChange = () => {
+      const hash = window.location.hash.replace('#', '') as NavTab;
+      if (['overview', 'leads', 'campaigns', 'schedule', 'settings'].includes(hash)) {
+        setActiveTab(hash);
+      } else {
+        setActiveTab('overview');
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
   const showToast = useCallback((msg: string, tone: 'ok' | 'err' = 'ok') => {
     setToast({ msg, tone });
     setTimeout(() => {
@@ -50,12 +65,17 @@ export default function App() {
   }, []);
 
   const checkAuth = useCallback(async () => {
+    setAuthError('');
     try {
       const status = await api.authStatus();
       setAuth(status);
       return status;
-    } catch {
-      setAuth({ initialized: true, authenticated: false, user: null });
+    } catch (err) {
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : 'Sunucu şu an uyanıyor veya erişilemiyor. Birkaç saniye sonra tekrar deneyin.'
+      );
       return null;
     }
   }, []);
@@ -115,13 +135,24 @@ export default function App() {
     setAuth({ initialized: true, authenticated: false, user: null });
   };
 
-  // Boot spinner while checking JWT session
+  // Boot spinner or Render cold-start retry screen while checking JWT session
   if (!auth) {
     return (
-      <div className="min-h-screen bg-bg text-ink flex items-center justify-center">
-        <div className="font-mono text-xs uppercase tracking-widest text-muted">
-          Oturum doğrulanıyor...
-        </div>
+      <div className="min-h-screen bg-bg text-ink flex items-center justify-center p-4">
+        {authError ? (
+          <div className="ledger-card max-w-md w-full p-6 space-y-4 text-center">
+            <div className="kicker text-accent">Sunucu Bağlantısı</div>
+            <h2 className="text-lg font-bold">Sunucu uyanıyor veya yanıt vermedi</h2>
+            <p className="text-[13px] text-muted leading-relaxed">{authError}</p>
+            <button type="button" onClick={() => checkAuth()} className="btn-primary w-full">
+              Tekrar Bağlan
+            </button>
+          </div>
+        ) : (
+          <div className="font-mono text-xs uppercase tracking-widest text-muted">
+            Oturum doğrulanıyor...
+          </div>
+        )}
       </div>
     );
   }
