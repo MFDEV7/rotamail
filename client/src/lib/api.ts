@@ -119,7 +119,7 @@ export interface Lead {
   source: string;
   mx_verified: number;
   quality_score?: number;
-  status: 'pending' | 'scheduled' | 'sent' | 'failed' | 'unsubscribed' | 'skipped';
+  status: 'pending' | 'scheduled' | 'sending' | 'sent' | 'failed' | 'unsubscribed' | 'skipped';
   scheduled_for: string | null;
   sent_at: string | null;
   error_message: string | null;

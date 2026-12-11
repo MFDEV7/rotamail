@@ -46,6 +46,7 @@ import {
   getKeepAliveOverview,
   keepAliveRuntime,
   reloadKeepAliveTimer,
+  validateKeepAliveUrl,
 } from './keepAlive.mjs';
 import {
   checkLoginLockout,
@@ -104,6 +105,71 @@ app.use(
 function parsePositiveInt(val) {
   const n = Number(val);
   return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function clampInt(val, min, max, fallback) {
+  const n = Math.round(Number(val));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+const STRICT_EMAIL_RE =
+  /^[^\s@/\\?#;,<>'"`]+@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/i;
+
+function isValidStrictEmail(val) {
+  const s = String(val || '').trim().toLowerCase();
+  return s.length > 0 && s.length <= 254 && !s.includes('..') && STRICT_EMAIL_RE.test(s);
+}
+
+// Quote-aware CSV record splitter supporting multi-line quoted cells without breaking records
+function splitCsvRecords(rawText, maxRecords = 2000) {
+  const str = String(rawText || '');
+  const records = [];
+  let cur = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === '"') {
+      if (inQuotes && str[i + 1] === '"') {
+        cur += '""';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+        cur += ch;
+      }
+    } else if (!inQuotes && (ch === '\n' || ch === '\r')) {
+      if (ch === '\r' && str[i + 1] === '\n') i++;
+      const trimmed = cur.trim();
+      if (trimmed) {
+        records.push(trimmed);
+        if (records.length >= maxRecords) return records;
+      }
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  const tail = cur.trim();
+  if (tail && records.length < maxRecords) {
+    records.push(tail);
+  }
+  return records;
+}
+
+function normalizeCsvHeader(h) {
+  return String(h || '')
+    .replace(/İ/g, 'i')
+    .replace(/I/g, 'i')
+    .replace(/ı/g, 'i')
+    .toLowerCase()
+    .replace(/\u0307/g, '')
+    .replace(/ş/g, 's')
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .replace(/[^a-z0-9]/g, '');
 }
 
 function parseOptionalIsoDate(val) {
@@ -644,11 +710,28 @@ app.post('/api/auth/logout', async (req, res) => {
     try {
       const payload = verifyRefreshToken(refreshToken, DATA_DIR);
       const jti = String(payload.jti);
-      // Evict both direct jti AND any parent rotation entry that minted this jti (prevents 10s replay resurrection!)
-      for (const [k, v] of recentRotations.entries()) {
-        if (k === jti || v.newJti === jti) recentRotations.delete(k);
+      // Walk & evict the ENTIRE multi-hop rotation chain (ancestors + descendants) so R1->R2->R3 logout kills R1 too!
+      const toEvict = new Set([jti]);
+      let expanded = true;
+      while (expanded) {
+        expanded = false;
+        for (const [k, v] of recentRotations.entries()) {
+          if (v.newJti && toEvict.has(v.newJti) && !toEvict.has(k)) {
+            toEvict.add(k);
+            expanded = true;
+          }
+          if (toEvict.has(k) && v.newJti && !toEvict.has(v.newJti)) {
+            toEvict.add(v.newJti);
+            expanded = true;
+          }
+        }
       }
-      await dbRun('UPDATE refresh_tokens SET revoked = 1 WHERE jti = ?', jti);
+      for (const k of toEvict) {
+        recentRotations.delete(k);
+      }
+      for (const k of toEvict) {
+        await dbRun('UPDATE refresh_tokens SET revoked = 1 WHERE jti = ?', k);
+      }
     } catch {
       // ignore
     }
@@ -728,10 +811,14 @@ app.get('/api/keepalive/status', async (_req, res) => {
 
 app.put('/api/keepalive/config', async (req, res) => {
   const b = req.body || {};
-  const interval = Math.max(1, Math.min(1440, Number(b.keepalive_interval_minutes) || 10));
+  const urlCheck = await validateKeepAliveUrl(b.keepalive_url);
+  if (!urlCheck.ok) {
+    return res.status(400).json({ error: urlCheck.error });
+  }
+  const interval = clampInt(b.keepalive_interval_minutes, 1, 1440, 10);
   await saveSettings({
     keepalive_enabled: Boolean(b.keepalive_enabled),
-    keepalive_url: String(b.keepalive_url || '').trim(),
+    keepalive_url: urlCheck.value,
     keepalive_interval_minutes: interval,
     keepalive_run_scheduler: b.keepalive_run_scheduler !== false,
   });
@@ -984,15 +1071,15 @@ app.post('/api/campaigns', async (req, res) => {
     bodyText,
     b.status === 'active' ? 'active' : 'paused',
     ['interval', 'dates', 'both'].includes(b.schedule_mode) ? b.schedule_mode : 'interval',
-    Math.max(1, Number(b.interval_minutes) || 15),
-    Math.max(1, Number(b.daily_limit) || 40),
+    clampInt(b.interval_minutes, 1, 1440, 15),
+    clampInt(b.daily_limit, 1, 5000, 40),
     sendWindowStart,
     sendWindowEnd,
     startDateParsed.value,
     endDateParsed.value,
     b.single_send_only === false || b.single_send_only === 0 ? 0 : 1,
     b.auto_discover === false || b.auto_discover === 0 ? 0 : 1,
-    Math.max(1, Number(b.auto_discover_interval_hours) || 24),
+    clampInt(b.auto_discover_interval_hours, 1, 720, 24),
     now,
     now
   );
@@ -1081,10 +1168,10 @@ app.put('/api/campaigns/:id', async (req, res) => {
     nextStatus,
     nextMode,
     b.interval_minutes !== undefined
-      ? Math.max(1, Number(b.interval_minutes) || 15)
+      ? clampInt(b.interval_minutes, 1, 1440, existing.interval_minutes || 15)
       : existing.interval_minutes,
     b.daily_limit !== undefined
-      ? Math.max(1, Number(b.daily_limit) || 40)
+      ? clampInt(b.daily_limit, 1, 5000, existing.daily_limit || 40)
       : existing.daily_limit,
     nextStartWindow,
     nextEndWindow,
@@ -1097,7 +1184,7 @@ app.put('/api/campaigns/:id', async (req, res) => {
       : existing.single_send_only,
     b.auto_discover !== undefined ? (b.auto_discover ? 1 : 0) : existing.auto_discover,
     b.auto_discover_interval_hours !== undefined
-      ? Math.max(1, Number(b.auto_discover_interval_hours) || 24)
+      ? clampInt(b.auto_discover_interval_hours, 1, 720, existing.auto_discover_interval_hours || 24)
       : existing.auto_discover_interval_hours,
     now,
     id
@@ -1324,11 +1411,7 @@ app.post('/api/leads/import-csv', async (req, res) => {
     return res.status(404).json({ error: 'Seçilen kampanya bulunamadı.' });
   }
 
-  const lines = String(csvText)
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .slice(0, 2000);
+  const lines = splitCsvRecords(csvText, 2000);
 
   // Preload suppressed & existing emails once to avoid N×2 Turso round-trips
   const [supRows, existingRows] = await Promise.all([
@@ -1340,33 +1423,49 @@ app.post('/api/leads/import-csv', async (req, res) => {
     ...existingRows.map((r) => String(r.email || '').toLowerCase()),
   ]);
 
-  // Detect optional header row (including RotaMail's own export.csv format!)
+  // Detect optional header row (including Turkish headers & RotaMail's own export.csv format!)
   let headerMap = null;
   let dataLines = lines;
   if (lines.length > 0) {
-    const firstCols = parseCsvLine(lines[0].replace(/^\uFEFF/, '')).map((h) =>
-      h.toLowerCase().replace(/[^a-z0-9çğıöşü]/g, '')
-    );
-    const hasEmailHeader = firstCols.some((h) => h === 'eposta' || h === 'email' || h === 'mail');
-    const hasMetaHeader = firstCols.some((h) =>
-      ['firma', 'firmaadi', 'company', 'companyname', 'telefon', 'phone', 'ulke', 'ülke', 'country', 'sehir', 'şehir', 'city', 'website'].includes(h)
-    );
+    const firstCols = parseCsvLine(lines[0].replace(/^\uFEFF/, '')).map(normalizeCsvHeader);
+    const emailAliases = ['eposta', 'epostaadresi', 'email', 'emailaddress', 'mail'];
+    const companyAliases = ['firma', 'firmaadi', 'company', 'companyname', 'sirket', 'sirketadi', 'unvan'];
+    const metaAliases = [
+      ...companyAliases,
+      'telefon',
+      'phone',
+      'tel',
+      'ulke',
+      'country',
+      'sehir',
+      'city',
+      'website',
+      'web',
+      'sektor',
+      'sector',
+    ];
+    const hasEmailHeader = firstCols.some((h) => emailAliases.includes(h));
+    const hasMetaHeader = firstCols.some((h) => metaAliases.includes(h));
     if (hasEmailHeader && hasMetaHeader) {
       const idxOf = (aliases) => firstCols.findIndex((h) => aliases.includes(h));
       headerMap = {
-        company: idxOf(['firma', 'firmaadi', 'company', 'companyname', 'sirket']),
-        email: idxOf(['eposta', 'email', 'mail']),
+        company: idxOf(companyAliases),
+        email: idxOf(emailAliases),
         phone: idxOf(['telefon', 'phone', 'tel']),
         website: idxOf(['website', 'web', 'url', 'site']),
-        country: idxOf(['ulke', 'ülke', 'country']),
-        city: idxOf(['sehir', 'şehir', 'city']),
-        sector: idxOf(['sektor', 'sektör', 'sector']),
+        country: idxOf(['ulke', 'country']),
+        city: idxOf(['sehir', 'city']),
+        sector: idxOf(['sektor', 'sector']),
       };
       dataLines = lines.slice(1);
     }
   }
 
-  const unescapeCsvFormula = (v) => String(v || '').replace(/^'(?=[=+\-@])/, '').trim();
+  const unescapeCsvFormula = (v) =>
+    String(v || '')
+      .replace(/[\r\n]+/g, ' ')
+      .replace(/^'(?=[=+\-@])/, '')
+      .trim();
 
   let added = 0;
   let skipped = 0;
@@ -1383,7 +1482,10 @@ app.post('/api/leads/import-csv', async (req, res) => {
     let sector = '';
 
     if (headerMap) {
-      const rawEmail = headerMap.email >= 0 ? parts[headerMap.email] : parts.find((p) => p.includes('@'));
+      const rawEmail =
+        headerMap.email >= 0
+          ? parts[headerMap.email]
+          : parts.find((p) => Boolean(normalizeBusinessEmail(unescapeCsvFormula(p))));
       email = normalizeBusinessEmail(unescapeCsvFormula(rawEmail));
       if (!email || blocked.has(email)) {
         skipped++;
@@ -1399,13 +1501,17 @@ app.post('/api/leads/import-csv', async (req, res) => {
       website = headerMap.website >= 0 ? sanitizeHttpUrl(unescapeCsvFormula(parts[headerMap.website])) : '';
       sector = headerMap.sector >= 0 ? unescapeCsvFormula(parts[headerMap.sector]) : '';
     } else {
-      const emailPart = parts.find((p) => p.includes('@'));
-      email = normalizeBusinessEmail(unescapeCsvFormula(emailPart));
+      const emailIdx = parts.findIndex((p) => Boolean(normalizeBusinessEmail(unescapeCsvFormula(p))));
+      if (emailIdx < 0) {
+        skipped++;
+        continue;
+      }
+      email = normalizeBusinessEmail(unescapeCsvFormula(parts[emailIdx]));
       if (!email || blocked.has(email)) {
         skipped++;
         continue;
       }
-      const otherParts = parts.filter((p) => p !== emailPart).map(unescapeCsvFormula);
+      const otherParts = parts.filter((_, idx) => idx !== emailIdx).map(unescapeCsvFormula);
       company = otherParts[0] || email.split('@')[1].split('.')[0];
       city = otherParts[1] || '';
       const countryCandidate = (otherParts[2] || '').toUpperCase();
@@ -1538,7 +1644,7 @@ app.post('/api/leads/bulk-action', async (req, res) => {
   let affected = 0;
   for (const id of validIds.slice(0, 300)) {
     if (action === 'delete') {
-      const r = await dbRun('DELETE FROM leads WHERE id = ?', id);
+      const r = await dbRun(`DELETE FROM leads WHERE id = ? AND status != 'sending'`, id);
       affected += r.changes;
     } else if (action === 'schedule') {
       const r = await dbRun(
@@ -1621,7 +1727,13 @@ app.put('/api/leads/:id', async (req, res) => {
 app.delete('/api/leads/:id', async (req, res) => {
   const id = parsePositiveInt(req.params.id);
   if (!id) return res.status(400).json({ error: 'Geçersiz kayıt kimliği.' });
-  await dbRun('DELETE FROM leads WHERE id = ?', id);
+  const existing = await dbGet('SELECT status FROM leads WHERE id = ?', id);
+  if (existing && existing.status === 'sending') {
+    return res
+      .status(409)
+      .json({ error: 'Bu alıcıya şu an e-posta gönderiliyor; gönderim tamamlanana kadar silinemez.' });
+  }
+  await dbRun(`DELETE FROM leads WHERE id = ? AND status != 'sending'`, id);
   res.json({ ok: true });
 });
 
@@ -1688,15 +1800,15 @@ app.post('/api/schedule/slots', async (req, res) => {
     ) VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
     campaignId,
     runAtParsed.value,
-    Math.max(1, Math.min(200, Number(b.batch_size) || 15)),
-    Math.max(10, Math.min(3600, Number(b.spacing_seconds) || 30)),
+    clampInt(b.batch_size, 1, 200, 15),
+    clampInt(b.spacing_seconds, 10, 3600, 30),
     String(b.note || '').trim(),
     now
   );
 
   res.status(201).json(
     await dbGet(
-      `SELECT s.*, c.name AS campaign_name
+      `SELECT s.*, c.name AS campaign_name, c.status AS campaign_status
        FROM scheduled_slots s JOIN campaigns c ON c.id = s.campaign_id
        WHERE s.id = ?`,
       Number(result.lastInsertRowid)
@@ -1780,18 +1892,26 @@ app.get('/api/settings', async (_req, res) => {
 });
 
 app.put('/api/settings', async (req, res) => {
-  const updated = await saveSettings(req.body || {});
+  const patch = { ...(req.body || {}) };
+  if ('keepalive_url' in patch) {
+    const urlCheck = await validateKeepAliveUrl(patch.keepalive_url);
+    if (!urlCheck.ok) {
+      return res.status(400).json({ error: urlCheck.error });
+    }
+    patch.keepalive_url = urlCheck.value;
+  }
+  const updated = await saveSettings(patch);
   if (
-    'smtp_host' in (req.body || {}) ||
-    'smtp_user' in (req.body || {}) ||
-    'smtp_pass' in (req.body || {})
+    'smtp_host' in patch ||
+    'smtp_user' in patch ||
+    'smtp_pass' in patch
   ) {
     resetSchedulerFailureBreaker();
   }
   if (
-    'keepalive_enabled' in (req.body || {}) ||
-    'keepalive_url' in (req.body || {}) ||
-    'keepalive_interval_minutes' in (req.body || {})
+    'keepalive_enabled' in patch ||
+    'keepalive_url' in patch ||
+    'keepalive_interval_minutes' in patch
   ) {
     await reloadKeepAliveTimer();
   }
@@ -1830,7 +1950,7 @@ app.get('/api/suppression', async (_req, res) => {
 app.post('/api/suppression', async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const reason = String(req.body?.reason || 'Manuel eklendi').trim();
-  if (!email || !email.includes('@')) {
+  if (!isValidStrictEmail(email)) {
     return res.status(400).json({ error: 'Geçerli bir e-posta adresi girin.' });
   }
   await dbRun(

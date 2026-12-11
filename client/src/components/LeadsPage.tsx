@@ -44,6 +44,7 @@ interface LeadsPageProps {
 const LEAD_STATUS_META: Record<string, { label: string; cls: string }> = {
   pending: { label: 'Sırada', cls: 'bg-surface-subtle text-ink' },
   scheduled: { label: 'Tarih Planlı', cls: 'bg-accent-soft text-accent' },
+  sending: { label: 'Gönderiliyor...', cls: 'bg-warning-soft text-warning' },
   sent: { label: 'Gönderildi', cls: 'bg-success-soft text-success' },
   failed: { label: 'Hata', cls: 'bg-danger-soft text-danger' },
   unsubscribed: { label: 'Kara Liste', cls: 'bg-surface-subtle text-muted' },
@@ -134,6 +135,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
   const handleCampaignSelect = (id: number) => {
     hydratedCampaignIdRef.current = 0;
     setSelectedCampaignId(id);
+    setCountryFilter('all');
     setSelectedIds([]);
     setProgress(null);
     setDiscovering(false);
@@ -878,13 +880,17 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                 className="field-input w-auto py-1.5 text-[12.5px] font-mono"
               >
                 <option value="all">Tüm Ülkeler</option>
-                {Array.from(new Set([...discoveredCountryCodes, ...selectedCountries])).map(
-                  (code) => (
-                    <option key={code} value={code}>
-                      {code} · {countryNameMap.get(code) || code}
-                    </option>
-                  )
-                )}
+                {Array.from(
+                  new Set([
+                    ...discoveredCountryCodes,
+                    ...selectedCountries,
+                    ...(countryFilter !== 'all' ? [countryFilter] : []),
+                  ])
+                ).map((code) => (
+                  <option key={code} value={code}>
+                    {code} · {countryNameMap.get(code) || code}
+                  </option>
+                ))}
               </select>
 
               <div className="flex items-center rounded-[7px] border border-border p-0.5 bg-surface-subtle text-[12px] overflow-x-auto">
@@ -1035,47 +1041,51 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                     )}
 
                     <div className="flex items-center gap-1.5 pt-1 pl-6">
-                      {lead.status !== 'sent' && lead.status !== 'unsubscribed' && (
-                        <>
-                          <button
-                            type="button"
-                            disabled={sendingId === lead.id}
-                            onClick={() => handleSendNow(lead)}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-[6px] bg-accent-soft text-accent font-medium text-[12px]"
-                          >
-                            {sendingId === lead.id ? (
-                              <Loader2 size={12} className="animate-spin" />
-                            ) : (
-                              <Send size={12} />
-                            )}
-                            Gönder
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setBulkScheduleOpen(false);
-                              setScheduleLead(lead);
-                              setScheduleDateInput(toLocalDateTimeInput(lead.scheduled_for));
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[6px] border border-border text-[12px]"
-                          >
-                            <CalendarPlus size={13} /> Tarih
-                          </button>
-                        </>
-                      )}
+                      {lead.status !== 'sent' &&
+                        lead.status !== 'unsubscribed' &&
+                        lead.status !== 'sending' && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={sendingId === lead.id}
+                              onClick={() => handleSendNow(lead)}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-[6px] bg-accent-soft text-accent font-medium text-[12px]"
+                            >
+                              {sendingId === lead.id ? (
+                                <Loader2 size={12} className="animate-spin" />
+                              ) : (
+                                <Send size={12} />
+                              )}
+                              Gönder
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBulkScheduleOpen(false);
+                                setScheduleLead(lead);
+                                setScheduleDateInput(toLocalDateTimeInput(lead.scheduled_for));
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[6px] border border-border text-[12px]"
+                            >
+                              <CalendarPlus size={13} /> Tarih
+                            </button>
+                          </>
+                        )}
                       <button
                         type="button"
+                        disabled={lead.status === 'sending'}
                         onClick={() => handleUnsubscribe(lead)}
                         aria-label="Kara listeye al"
-                        className="p-1.5 rounded-[6px] border border-border text-muted ml-auto"
+                        className="p-1.5 rounded-[6px] border border-border text-muted ml-auto disabled:opacity-40 disabled:cursor-not-allowed"
                       >
                         <Ban size={14} />
                       </button>
                       <button
                         type="button"
+                        disabled={lead.status === 'sending'}
                         onClick={() => handleDelete(lead)}
                         aria-label="Sil"
-                        className="p-1.5 rounded-[6px] border border-border text-muted"
+                        className="p-1.5 rounded-[6px] border border-border text-muted disabled:opacity-40 disabled:cursor-not-allowed"
                       >
                         <Trash2 size={14} />
                       </button>
@@ -1194,49 +1204,53 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
 
                         <td className="py-3 px-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
-                            {lead.status !== 'sent' && lead.status !== 'unsubscribed' && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setBulkScheduleOpen(false);
-                                    setScheduleLead(lead);
-                                    setScheduleDateInput(toLocalDateTimeInput(lead.scheduled_for));
-                                  }}
-                                  title="Bu firmaya özel gönderim tarihi belirle"
-                                  className="p-1.5 rounded-[6px] border border-border hover:border-accent hover:text-accent transition-colors"
-                                >
-                                  <CalendarPlus size={14} />
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={sendingId === lead.id}
-                                  onClick={() => handleSendNow(lead)}
-                                  title="Şimdi gönder"
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[6px] bg-accent-soft text-accent font-medium text-[12px] hover:bg-accent hover:text-accent-contrast transition-colors"
-                                >
-                                  {sendingId === lead.id ? (
-                                    <Loader2 size={12} className="animate-spin" />
-                                  ) : (
-                                    <Send size={12} />
-                                  )}
-                                  Gönder
-                                </button>
-                              </>
-                            )}
+                            {lead.status !== 'sent' &&
+                              lead.status !== 'unsubscribed' &&
+                              lead.status !== 'sending' && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setBulkScheduleOpen(false);
+                                      setScheduleLead(lead);
+                                      setScheduleDateInput(toLocalDateTimeInput(lead.scheduled_for));
+                                    }}
+                                    title="Bu firmaya özel gönderim tarihi belirle"
+                                    className="p-1.5 rounded-[6px] border border-border hover:border-accent hover:text-accent transition-colors"
+                                  >
+                                    <CalendarPlus size={14} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={sendingId === lead.id}
+                                    onClick={() => handleSendNow(lead)}
+                                    title="Şimdi gönder"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[6px] bg-accent-soft text-accent font-medium text-[12px] hover:bg-accent hover:text-accent-contrast transition-colors"
+                                  >
+                                    {sendingId === lead.id ? (
+                                      <Loader2 size={12} className="animate-spin" />
+                                    ) : (
+                                      <Send size={12} />
+                                    )}
+                                    Gönder
+                                  </button>
+                                </>
+                              )}
                             <button
                               type="button"
+                              disabled={lead.status === 'sending'}
                               onClick={() => handleUnsubscribe(lead)}
                               title="Kara listeye al"
-                              className="p-1.5 rounded-[6px] border border-border text-muted hover:text-warning hover:border-warning transition-colors"
+                              className="p-1.5 rounded-[6px] border border-border text-muted hover:text-warning hover:border-warning transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                             >
                               <Ban size={14} />
                             </button>
                             <button
                               type="button"
+                              disabled={lead.status === 'sending'}
                               onClick={() => handleDelete(lead)}
                               title="Sil"
-                              className="p-1.5 rounded-[6px] border border-border text-muted hover:text-danger hover:border-danger transition-colors"
+                              className="p-1.5 rounded-[6px] border border-border text-muted hover:text-danger hover:border-danger transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                             >
                               <Trash2 size={14} />
                             </button>

@@ -1,5 +1,5 @@
 import { DB_DRIVER, IS_TURSO, dbAll, dbRun, getSettings } from './db.mjs';
-import { safeFetch } from './security.mjs';
+import { isSafePublicUrl, safeFetch } from './security.mjs';
 import { runSchedulerTick } from './scheduler.mjs';
 
 let pingTimer = null;
@@ -32,6 +32,7 @@ function resolvePingUrl(configuredUrl) {
 function isOwnLocalPing(urlStr) {
   try {
     const u = new URL(urlStr);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
     const port = String(Number(process.env.PORT) || 3847);
     return (
       (u.hostname === '127.0.0.1' || u.hostname === 'localhost') &&
@@ -41,6 +42,37 @@ function isOwnLocalPing(urlStr) {
   } catch {
     return false;
   }
+}
+
+export async function validateKeepAliveUrl(rawUrl) {
+  const cleaned = String(rawUrl ?? '').trim();
+  if (!cleaned) return { ok: true, value: '' };
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    return {
+      ok: false,
+      error: 'Keep-Alive URL geçerli bir http:// veya https:// adresi olmalıdır.',
+    };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      error: 'Keep-Alive URL yalnızca http:// veya https:// protokolünü destekler.',
+    };
+  }
+  if (isOwnLocalPing(cleaned)) {
+    return { ok: true, value: cleaned };
+  }
+  const safe = await isSafePublicUrl(cleaned);
+  if (!safe) {
+    return {
+      ok: false,
+      error: 'Keep-Alive URL özel/yerel ağ adreslerine yönlendirilemez (SSRF koruması).',
+    };
+  }
+  return { ok: true, value: cleaned };
 }
 
 export async function executeKeepAlivePing(source = 'auto') {

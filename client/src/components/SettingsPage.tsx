@@ -253,7 +253,10 @@ export function SettingsPage({
       setCurrentPw('');
       setNewPw('');
       onToast(res.message);
-      loadAll().catch(() => {});
+      api
+        .getSecurityLogs()
+        .then((sec) => setSecurityLogs(Array.isArray(sec) ? sec : []))
+        .catch(() => {});
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Şifre değiştirilemedi', 'err');
     } finally {
@@ -284,7 +287,10 @@ export function SettingsPage({
       await api.addSuppression(newSuppressEmail.trim(), 'Manuel eklendi');
       setNewSuppressEmail('');
       onToast('E-posta kara listeye eklendi.');
-      loadAll().catch(() => {});
+      api
+        .getSuppression()
+        .then((sup) => setSuppression(Array.isArray(sup) ? sup : []))
+        .catch(() => {});
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Eklenemedi', 'err');
     }
@@ -1043,7 +1049,10 @@ export function SettingsPage({
                       try {
                         await api.removeSuppression(item.email);
                         onToast(`${item.email} kara listeden çıkarıldı.`);
-                        loadAll().catch(() => {});
+                        api
+                          .getSuppression()
+                          .then((sup) => setSuppression(Array.isArray(sup) ? sup : []))
+                          .catch(() => {});
                       } catch (err) {
                         onToast(err instanceof Error ? err.message : 'İşlem başarısız', 'err');
                       }
