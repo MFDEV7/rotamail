@@ -121,24 +121,46 @@ function isValidStrictEmail(val) {
   return s.length > 0 && s.length <= 254 && !s.includes('..') && STRICT_EMAIL_RE.test(s);
 }
 
-// Quote-aware CSV record splitter supporting multi-line quoted cells without breaking records
+function isCsvClosingBoundary(str, idx, specificDelim = null) {
+  let j = idx;
+  while (j < str.length && str[j] === ' ') j++;
+  if (j >= str.length) return true;
+  const c = str[j];
+  if (c === '\n' || c === '\r') return true;
+  if (specificDelim !== null) return c === specificDelim;
+  return c === ';' || c === ',' || c === '\t' || c === '|';
+}
+
+// RFC 4180 field-boundary quote-aware CSV record splitter supporting multi-line quoted cells
+// without letting mid-field quotes (e.g. `20" Konteyner`) swallow subsequent rows
 function splitCsvRecords(rawText, maxRecords = 2000) {
-  const str = String(rawText || '');
+  const str = String(rawText || '').replace(/^\uFEFF/, '');
   const records = [];
   let cur = '';
   let inQuotes = false;
+  let atFieldStart = true;
 
   for (let i = 0; i < str.length; i++) {
     const ch = str[i];
-    if (ch === '"') {
-      if (inQuotes && str[i + 1] === '"') {
-        cur += '""';
-        i++;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (str[i + 1] === '"') {
+          cur += '""';
+          i++;
+        } else if (isCsvClosingBoundary(str, i + 1)) {
+          inQuotes = false;
+          cur += ch;
+        } else {
+          cur += ch;
+        }
       } else {
-        inQuotes = !inQuotes;
         cur += ch;
       }
-    } else if (!inQuotes && (ch === '\n' || ch === '\r')) {
+    } else if (ch === '"' && atFieldStart) {
+      inQuotes = true;
+      atFieldStart = false;
+      cur += ch;
+    } else if (ch === '\n' || ch === '\r') {
       if (ch === '\r' && str[i + 1] === '\n') i++;
       const trimmed = cur.trim();
       if (trimmed) {
@@ -146,8 +168,14 @@ function splitCsvRecords(rawText, maxRecords = 2000) {
         if (records.length >= maxRecords) return records;
       }
       cur = '';
+      atFieldStart = true;
     } else {
       cur += ch;
+      if (ch === ';' || ch === ',' || ch === '\t' || ch === '|') {
+        atFieldStart = true;
+      } else if (ch !== ' ') {
+        atFieldStart = false;
+      }
     }
   }
   const tail = cur.trim();
@@ -207,25 +235,35 @@ function isValidHHMM(val) {
   return h >= 0 && h <= 23 && min >= 0 && min <= 59;
 }
 
-// Quote-aware CSV line parser supporting ; , | and tab delimiters without splitting inside quotes
+// RFC 4180 field-boundary quote-aware CSV line parser supporting ; , | and tab delimiters
+// without splitting inside quoted fields or letting mid-field quotes swallow columns
 function parseCsvLine(line) {
-  const str = String(line || '');
+  const str = String(line || '').replace(/^\uFEFF/, '');
   const delimiters = [';', '\t', '|', ','];
   let chosen = ';';
   let bestCount = 0;
   for (const delim of delimiters) {
     let inQ = false;
+    let atStart = true;
     let count = 0;
     for (let i = 0; i < str.length; i++) {
       const ch = str[i];
-      if (ch === '"') {
-        if (inQ && str[i + 1] === '"') {
-          i++;
-        } else {
-          inQ = !inQ;
+      if (inQ) {
+        if (ch === '"') {
+          if (str[i + 1] === '"') {
+            i++;
+          } else if (isCsvClosingBoundary(str, i + 1, delim)) {
+            inQ = false;
+          }
         }
-      } else if (!inQ && ch === delim) {
+      } else if (ch === '"' && atStart) {
+        inQ = true;
+        atStart = false;
+      } else if (ch === delim) {
         count++;
+        atStart = true;
+      } else if (ch !== ' ') {
+        atStart = false;
       }
     }
     if (count > bestCount) {
@@ -233,25 +271,44 @@ function parseCsvLine(line) {
       chosen = delim;
     }
   }
-  if (bestCount === 0) return [str.trim().replace(/^"|"$/g, '')];
+  if (bestCount === 0) {
+    const trimmed = str.trim();
+    if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+      return [trimmed.slice(1, -1).replace(/""/g, '"').trim()];
+    }
+    return [trimmed];
+  }
 
   const fields = [];
   let cur = '';
   let inQuotes = false;
+  let atFieldStart = true;
   for (let i = 0; i < str.length; i++) {
     const ch = str[i];
-    if (ch === '"') {
-      if (inQuotes && str[i + 1] === '"') {
-        cur += '"';
-        i++;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (str[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else if (isCsvClosingBoundary(str, i + 1, chosen)) {
+          inQuotes = false;
+        } else {
+          cur += '"';
+        }
       } else {
-        inQuotes = !inQuotes;
+        cur += ch;
       }
-    } else if (!inQuotes && ch === chosen) {
+    } else if (ch === '"' && atFieldStart) {
+      inQuotes = true;
+      atFieldStart = false;
+      cur = '';
+    } else if (ch === chosen) {
       fields.push(cur.trim());
       cur = '';
+      atFieldStart = true;
     } else {
       cur += ch;
+      if (ch !== ' ') atFieldStart = false;
     }
   }
   fields.push(cur.trim());
@@ -740,12 +797,19 @@ app.post('/api/auth/logout', async (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/auth/change-password', requireAuth, async (req, res) => {
+app.post('/api/auth/change-password', authLimiter, requireAuth, async (req, res) => {
   const currentPassword = String(req.body?.currentPassword || '');
   const newPassword = String(req.body?.newPassword || '');
 
   const user = await dbGet('SELECT * FROM users WHERE id = ?', req.user.id);
   if (!user || !verifyPassword(currentPassword, user.password_hash)) {
+    await logSecurityEvent({
+      event: 'password_change_failed',
+      email: req.user.email,
+      ip: req.ip,
+      userAgent: req.headers['user-agent'],
+      detail: 'Şifre değiştirme denemesinde mevcut şifre hatalı.',
+    });
     return res.status(400).json({ error: 'Mevcut şifre hatalı.' });
   }
 
@@ -1256,7 +1320,7 @@ app.post('/api/discovery/start', discoveryLimiter, async (req, res) => {
       keywords: resolvedKeywords,
       cities,
       countries: countries ? normalizeCountryCodes(countries) : undefined,
-      maxLeads: Math.min(500, Math.max(5, Number(maxLeads) || 60)),
+      maxLeads: clampInt(maxLeads, 5, 500, 60),
       multiEmailPerCompany: multiEmailPerCompany !== false,
     });
 
@@ -1269,8 +1333,9 @@ app.post('/api/discovery/start', discoveryLimiter, async (req, res) => {
       state: progress,
     });
   } catch (err) {
+    console.error('Tarama başlatma hatası:', err);
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Tarama başlatılırken sunucu hatası oluştu.',
+      error: 'Tarama başlatılırken sunucu hatası oluştu.',
     });
   }
 });

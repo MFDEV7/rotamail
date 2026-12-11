@@ -112,6 +112,8 @@ function createTransporter(cfg) {
     auth: { user, pass },
     connectionTimeout: 12000,
     greetingTimeout: 10000,
+    socketTimeout: 20000,
+    dnsTimeout: 10000,
   });
 }
 

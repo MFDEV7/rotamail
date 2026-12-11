@@ -44,6 +44,7 @@ const EVENT_LABELS: Record<string, { label: string; cls: string }> = {
   login_failed: { label: 'Hatalı Giriş', cls: 'bg-danger-soft text-danger' },
   login_blocked: { label: 'Kilitlendi', cls: 'bg-danger-soft text-danger' },
   password_changed: { label: 'Şifre Değişti', cls: 'bg-warning-soft text-warning' },
+  password_change_failed: { label: 'Hatalı Şifre Değişimi', cls: 'bg-danger-soft text-danger' },
   sessions_revoked: { label: 'Oturumlar Kapatıldı', cls: 'bg-warning-soft text-warning' },
   token_reuse_detected: { label: 'Token Tekrarı', cls: 'bg-danger-soft text-danger' },
 };

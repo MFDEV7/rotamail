@@ -250,23 +250,48 @@ export function isValidBusinessEmail(raw) {
   return Boolean(normalizeBusinessEmail(raw));
 }
 
+function getTtlCache(map, key) {
+  const entry = map.get(key);
+  if (!entry) return undefined;
+  if (Date.now() > entry.expiresAt) {
+    map.delete(key);
+    return undefined;
+  }
+  return entry.value;
+}
+
+function setTtlCache(map, key, value, ttlMs, maxSize) {
+  if (map.size >= maxSize && !map.has(key)) {
+    const now = Date.now();
+    for (const [k, v] of map.entries()) {
+      if (now > v.expiresAt) map.delete(k);
+    }
+    if (map.size >= maxSize) map.clear();
+  }
+  map.set(key, { value, expiresAt: Date.now() + ttlMs });
+}
+
 const mxCache = new Map();
 
 export async function verifyEmailMx(email) {
   const domain = String(email).split('@')[1]?.toLowerCase();
   if (!domain) return false;
-  if (mxCache.has(domain)) return mxCache.get(domain);
+  const cached = getTtlCache(mxCache, domain);
+  if (cached !== undefined) return cached;
   try {
     const records = await Promise.race([
       dns.resolveMx(domain),
       new Promise((_, reject) => setTimeout(() => reject(new Error('MX timeout')), 3500)),
     ]);
     const ok = Array.isArray(records) && records.length > 0;
-    if (mxCache.size > 5000) mxCache.clear();
-    mxCache.set(domain, ok);
+    setTtlCache(mxCache, domain, ok, ok ? 6 * 3600_000 : 10 * 60_000, 5000);
     return ok;
-  } catch {
-    mxCache.set(domain, false);
+  } catch (err) {
+    const code = err?.code;
+    // Cache definitive NXDOMAIN/ENODATA briefly; never poison cache on transient timeouts
+    if (code === 'ENOTFOUND' || code === 'ENODATA') {
+      setTtlCache(mxCache, domain, false, 10 * 60_000, 5000);
+    }
     return false;
   }
 }
@@ -379,10 +404,14 @@ async function isSafePublicUrlCached(url) {
     const u = new URL(url);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
     const key = `${u.protocol}//${u.hostname.toLowerCase()}`;
-    if (safeHostCache.has(key)) return safeHostCache.get(key);
+    const cached = getTtlCache(safeHostCache, key);
+    if (cached !== undefined) return cached;
     const ok = await isSafePublicUrl(url);
-    if (safeHostCache.size > 4000) safeHostCache.clear();
-    safeHostCache.set(key, ok);
+    // Short 60s TTL on positive results prevents long-lived DNS-rebinding SSRF;
+    // never permanently cache negative results on transient DNS timeouts.
+    if (ok) {
+      setTtlCache(safeHostCache, key, true, 60_000, 4000);
+    }
     return ok;
   } catch {
     return false;
@@ -716,24 +745,28 @@ const cityBboxCache = new Map();
 
 async function getCityBbox(city, countryCode) {
   const key = `${countryCode}:${city}`.toLowerCase();
-  if (cityBboxCache.has(key)) return cityBboxCache.get(key);
+  const cached = getTtlCache(cityBboxCache, key);
+  if (cached !== undefined) return cached;
   try {
     const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
       city
     )}&countrycodes=${encodeURIComponent(countryCode.toLowerCase())}&format=jsonv2&limit=1`;
     const res = await fetchJsonWithTimeout(url, 6000);
-    const bb = res.ok && Array.isArray(res.data) ? res.data[0]?.boundingbox : null;
-    if (Array.isArray(bb) && bb.length === 4) {
-      // Nominatim returns [south, north, west, east]; Overpass expects (south,west,north,east)
-      const bbox = `${bb[0]},${bb[2]},${bb[1]},${bb[3]}`;
-      if (cityBboxCache.size > 500) cityBboxCache.clear();
-      cityBboxCache.set(key, bbox);
-      return bbox;
+    if (res.ok && Array.isArray(res.data)) {
+      const bb = res.data[0]?.boundingbox;
+      if (Array.isArray(bb) && bb.length === 4) {
+        // Nominatim returns [south, north, west, east]; Overpass expects (south,west,north,east)
+        const bbox = `${bb[0]},${bb[2]},${bb[1]},${bb[3]}`;
+        setTtlCache(cityBboxCache, key, bbox, 24 * 3600_000, 500);
+        return bbox;
+      }
+      // Genuine empty result from Nominatim (200 OK): short 15m TTL, never permanent
+      setTtlCache(cityBboxCache, key, null, 15 * 60_000, 500);
+      return null;
     }
   } catch {
-    // ignore
+    // Transient network / 429 / timeout: do NOT poison cityBboxCache
   }
-  cityBboxCache.set(key, null);
   return null;
 }
 
@@ -942,12 +975,12 @@ async function queryPublicWebSearch({ keyword, locationHint, countryCode, lang }
 export function normalizeCountryCodes(input) {
   const rawList = Array.isArray(input)
     ? input
-    : String(input || 'TR')
-        .split(',')
-        .map((s) => s.trim());
+    : typeof input === 'string'
+      ? input.split(',').map((s) => s.trim())
+      : ['TR'];
 
   const valid = rawList
-    .map((s) => s.toUpperCase())
+    .map((s) => (typeof s === 'string' ? s.trim().toUpperCase() : ''))
     .filter((code) => COUNTRY_BY_CODE.has(code));
 
   return Array.from(new Set(valid.length > 0 ? valid : ['TR']));
