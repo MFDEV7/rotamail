@@ -325,7 +325,7 @@ export function computeLeadScore({ email, siteHostname = '', mxVerified = false,
   return Math.min(100, score);
 }
 
-function extractContactsFromHtml(html) {
+export function extractContactsFromHtml(html) {
   const emails = new Set();
   let phone = '';
   if (!html) return { emails: [], phone };
@@ -333,21 +333,37 @@ function extractContactsFromHtml(html) {
   try {
     const $ = cheerio.load(html);
 
-    // 1. mailto: & tel: links
-    $('a[href^="mailto:"]').each((_, el) => {
-      const href = $(el).attr('href') || '';
-      try {
-        const cleaned = normalizeBusinessEmail(decodeURIComponent(href));
-        if (cleaned) emails.add(cleaned);
-      } catch {
-        // ignore malformed URI encoding
+    // 1. mailto:, tel: & Cloudflare data-cfemail links (case-insensitive & multi-recipient safe)
+    $('a[href]').each((_, el) => {
+      const rawHref = ($(el).attr('href') || '').trim();
+      if (/^mailto:/i.test(rawHref)) {
+        const addrPart = rawHref.replace(/^mailto:/i, '').split('?')[0];
+        let decoded = addrPart;
+        try {
+          decoded = decodeURIComponent(addrPart);
+        } catch {
+          // keep raw addrPart if malformed percent encoding
+        }
+        for (const part of decoded.split(/[,;]+/)) {
+          const cleaned = normalizeBusinessEmail(part);
+          if (cleaned) emails.add(cleaned);
+        }
+      } else if (!phone && /^tel:/i.test(rawHref)) {
+        const t = rawHref.replace(/^tel:/i, '').split('?')[0].trim();
+        if (t.length >= 7 && t.length <= 25) phone = t;
       }
     });
 
-    $('a[href^="tel:"]').each((_, el) => {
-      if (phone) return;
-      const t = ($(el).attr('href') || '').replace(/^tel:/i, '').trim();
-      if (t.length >= 7 && t.length <= 25) phone = t;
+    $('[data-cfemail]').each((_, el) => {
+      const hex = String($(el).attr('data-cfemail') || '').trim();
+      if (!/^[0-9a-f]{6,256}$/i.test(hex) || hex.length % 2 !== 0) return;
+      const key = parseInt(hex.slice(0, 2), 16);
+      let decoded = '';
+      for (let i = 2; i < hex.length; i += 2) {
+        decoded += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16) ^ key);
+      }
+      const cleaned = normalizeBusinessEmail(decoded);
+      if (cleaned) emails.add(cleaned);
     });
 
     // 2. Structured JSON-LD (Schema.org Organization / LocalBusiness / ContactPoint)
@@ -1614,7 +1630,9 @@ async function executeDiscovery({
     ).catch(() => {});
     return progress;
   } finally {
-    cancelTokens.delete(campaignId);
+    if (cancelTokens.get(campaignId) === ctrl) {
+      cancelTokens.delete(campaignId);
+    }
   }
 }
 

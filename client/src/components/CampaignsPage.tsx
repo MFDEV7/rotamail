@@ -59,6 +59,7 @@ export function CampaignsPage({
 }: CampaignsPageProps) {
   const [selectedId, setSelectedId] = useState<number | 'new'>(campaigns[0]?.id || 'new');
   const [saving, setSaving] = useState(false);
+  const [togglingId, setTogglingId] = useState<number | null>(null);
   const hydratedKeyRef = useRef<string>('');
   const pendingCreatedIdRef = useRef<number | null>(null);
 
@@ -163,6 +164,8 @@ export function CampaignsPage({
   };
 
   const handleToggle = async (camp: Campaign) => {
+    if (togglingId === camp.id) return;
+    setTogglingId(camp.id);
     try {
       const updated = await api.toggleCampaign(camp.id);
       onToast(
@@ -173,6 +176,8 @@ export function CampaignsPage({
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Durum değiştirilemedi', 'err');
+    } finally {
+      setTogglingId(null);
     }
   };
 
@@ -238,11 +243,12 @@ export function CampaignsPage({
                 </div>
                 <button
                   type="button"
+                  disabled={togglingId === camp.id}
                   onClick={(e) => {
                     e.stopPropagation();
                     handleToggle(camp);
                   }}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-mono text-[11px] font-medium shrink-0 transition-colors ${
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-mono text-[11px] font-medium shrink-0 transition-colors disabled:opacity-50 ${
                     isActive
                       ? 'bg-success-soft text-success'
                       : 'bg-surface-subtle text-muted hover:text-ink'
