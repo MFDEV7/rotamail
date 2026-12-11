@@ -69,6 +69,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
   const [discovering, setDiscovering] = useState(false);
   const nullPollCountRef = useRef(0);
   const loadLeadsRef = useRef<() => Promise<void>>(async () => {});
+  const loadSeqRef = useRef(0);
   const hydratedCampaignIdRef = useRef<number>(0);
 
   const [leads, setLeads] = useState<Lead[]>([]);
@@ -77,6 +78,10 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
   const [search, setSearch] = useState('');
   const [sendingId, setSendingId] = useState<number | null>(null);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [savingManual, setSavingManual] = useState(false);
+  const [importingCsv, setImportingCsv] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [savingSchedule, setSavingSchedule] = useState(false);
 
   // Modals
   const [showManualModal, setShowManualModal] = useState(false);
@@ -188,6 +193,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
   };
 
   const loadLeads = async () => {
+    const seq = ++loadSeqRef.current;
     try {
       const rows = await api.getLeads({
         campaignId: selectedCampaignId || 'all',
@@ -195,6 +201,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
         country: countryFilter,
         search,
       });
+      if (seq !== loadSeqRef.current) return;
       const safeRows = Array.isArray(rows) ? rows : [];
       setLeads(safeRows);
       setSelectedIds((prev) => prev.filter((id) => safeRows.some((r) => r.id === id)));
@@ -207,6 +214,12 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
   useEffect(() => {
     loadLeads();
   }, [selectedCampaignId, statusFilter, countryFilter, search]);
+
+  useEffect(() => {
+    return () => {
+      loadSeqRef.current++;
+    };
+  }, []);
 
   useEffect(() => {
     if (!selectedCampaignId) {
@@ -345,13 +358,14 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
     action: 'delete' | 'schedule' | 'unsubscribe' | 'reset_pending',
     scheduledForIso?: string
   ) => {
-    if (selectedIds.length === 0) return;
+    if (selectedIds.length === 0 || bulkBusy) return;
     if (
       action === 'delete' &&
       !window.confirm(`Seçili ${selectedIds.length} firma kalıcı olarak silinsin mi?`)
     ) {
       return;
     }
+    setBulkBusy(true);
     try {
       const res = await api.bulkLeadAction({
         ids: selectedIds,
@@ -371,15 +385,19 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       onGlobalRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Toplu işlem hatası', 'err');
+    } finally {
+      setBulkBusy(false);
     }
   };
 
   const handleSaveManual = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingManual) return;
     if (!selectedCampaignId) {
       onToast('Önce bir kampanya seçin.', 'err');
       return;
     }
+    setSavingManual(true);
     try {
       await api.createLead({
         campaignId: selectedCampaignId,
@@ -400,15 +418,19 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       onGlobalRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Ekleme hatası', 'err');
+    } finally {
+      setSavingManual(false);
     }
   };
 
   const handleImportCsv = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (importingCsv) return;
     if (!selectedCampaignId) {
       onToast('Önce bir kampanya seçin.', 'err');
       return;
     }
+    setImportingCsv(true);
     try {
       const res = await api.importCsv(selectedCampaignId, csvText);
       setShowCsvModal(false);
@@ -418,11 +440,14 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       onGlobalRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'CSV aktarma hatası', 'err');
+    } finally {
+      setImportingCsv(false);
     }
   };
 
   const handleSaveLeadSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingSchedule || bulkBusy) return;
     if (bulkScheduleOpen) {
       const iso = toSafeIsoDate(scheduleDateInput);
       if (!iso) {
@@ -433,6 +458,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       return;
     }
     if (!scheduleLead) return;
+    setSavingSchedule(true);
     try {
       await api.updateLead(scheduleLead.id, {
         scheduled_for: toSafeIsoDate(scheduleDateInput),
@@ -447,6 +473,8 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       onGlobalRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Planlama hatası', 'err');
+    } finally {
+      setSavingSchedule(false);
     }
   };
 
@@ -925,33 +953,37 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
+                  disabled={bulkBusy}
                   onClick={() => {
                     setScheduleLead(null);
                     setScheduleDateInput('');
                     setBulkScheduleOpen(true);
                   }}
-                  className="px-2.5 py-1 rounded-[6px] bg-surface border border-border text-ink hover:border-accent inline-flex items-center gap-1"
+                  className="px-2.5 py-1 rounded-[6px] bg-surface border border-border text-ink hover:border-accent inline-flex items-center gap-1 disabled:opacity-50"
                 >
                   <CalendarPlus size={13} /> Toplu Tarih Planla
                 </button>
                 <button
                   type="button"
+                  disabled={bulkBusy}
                   onClick={() => handleBulkAction('reset_pending')}
-                  className="px-2.5 py-1 rounded-[6px] bg-surface border border-border text-ink hover:border-accent"
+                  className="px-2.5 py-1 rounded-[6px] bg-surface border border-border text-ink hover:border-accent disabled:opacity-50"
                 >
                   Kuyruğa Al
                 </button>
                 <button
                   type="button"
+                  disabled={bulkBusy}
                   onClick={() => handleBulkAction('unsubscribe')}
-                  className="px-2.5 py-1 rounded-[6px] bg-surface border border-border text-warning"
+                  className="px-2.5 py-1 rounded-[6px] bg-surface border border-border text-warning disabled:opacity-50"
                 >
                   Kara Listeye Al
                 </button>
                 <button
                   type="button"
+                  disabled={bulkBusy}
                   onClick={() => handleBulkAction('delete')}
-                  className="px-2.5 py-1 rounded-[6px] bg-surface border border-border text-danger"
+                  className="px-2.5 py-1 rounded-[6px] bg-surface border border-border text-danger disabled:opacity-50"
                 >
                   Sil
                 </button>
@@ -1361,8 +1393,8 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
               >
                 Vazgeç
               </button>
-              <button type="submit" className="btn-primary">
-                Kaydet
+              <button type="submit" disabled={savingManual} className="btn-primary">
+                {savingManual ? 'Kaydediliyor...' : 'Kaydet'}
               </button>
             </div>
           </form>
@@ -1410,8 +1442,8 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
               >
                 Vazgeç
               </button>
-              <button type="submit" className="btn-primary">
-                Listeyi Aktar
+              <button type="submit" disabled={importingCsv} className="btn-primary">
+                {importingCsv ? 'Aktarılıyor...' : 'Listeyi Aktar'}
               </button>
             </div>
           </form>
@@ -1480,8 +1512,12 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
               >
                 İptal
               </button>
-              <button type="submit" className="btn-primary">
-                Tarihi Kaydet
+              <button
+                type="submit"
+                disabled={savingSchedule || bulkBusy}
+                className="btn-primary"
+              >
+                {savingSchedule || bulkBusy ? 'Kaydediliyor...' : 'Tarihi Kaydet'}
               </button>
             </div>
           </form>

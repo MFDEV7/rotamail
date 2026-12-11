@@ -60,6 +60,8 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
     end_date: '',
   });
   const [savingDrip, setSavingDrip] = useState(false);
+  const [addingSlot, setAddingSlot] = useState(false);
+  const [togglingCampaign, setTogglingCampaign] = useState(false);
   const hydratedCampIdRef = useRef<number>(0);
 
   const loadSlots = async () => {
@@ -112,6 +114,7 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
 
   const handleAddSlot = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (addingSlot) return;
     const runAtIso = toSafeIsoDate(slotForm.run_at);
     if (!runAtIso) {
       onToast('Lütfen geçerli bir gönderim tarihi ve saati seçin.', 'err');
@@ -121,6 +124,7 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
       onToast('Lütfen önce bir kampanya seçin.', 'err');
       return;
     }
+    setAddingSlot(true);
     try {
       await api.createSlot({
         campaign_id: Number(slotForm.campaign_id),
@@ -140,6 +144,8 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Takvim ekleme hatası', 'err');
+    } finally {
+      setAddingSlot(false);
     }
   };
 
@@ -181,7 +187,8 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
   };
 
   const handleToggleSelectedCampaign = async () => {
-    if (!selectedCampaignId) return;
+    if (!selectedCampaignId || togglingCampaign) return;
+    setTogglingCampaign(true);
     try {
       const updated = await api.toggleCampaign(selectedCampaignId);
       onToast(
@@ -192,6 +199,8 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Kampanya durumu güncellenemedi', 'err');
+    } finally {
+      setTogglingCampaign(false);
     }
   };
 
@@ -289,9 +298,9 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
             </div>
 
             <div className="flex justify-end">
-              <button type="submit" className="btn-primary">
+              <button type="submit" disabled={addingSlot} className="btn-primary">
                 <Plus size={15} />
-                Takvime Gönderim Ekle
+                {addingSlot ? 'Ekleniyor...' : 'Takvime Gönderim Ekle'}
               </button>
             </div>
           </form>
@@ -487,6 +496,7 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
             {selectedCampaign && (
               <button
                 type="button"
+                disabled={togglingCampaign}
                 onClick={handleToggleSelectedCampaign}
                 className="btn-secondary"
               >

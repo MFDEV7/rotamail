@@ -216,7 +216,10 @@ export function normalizeBusinessEmail(raw) {
     .split('?')[0]
     .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '');
   if (email.length < 6 || email.length > 120) return null;
-  if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,12}$/.test(email)) return null;
+  if (email.includes('..')) return null;
+  if (!/^[a-z0-9._%+-]+@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,16}$/.test(email)) {
+    return null;
+  }
 
   const [local, domain] = email.split('@');
   if (!local || !domain) return null;
@@ -375,9 +378,19 @@ function extractContactsFromHtml(html) {
       if (cleaned) emails.add(cleaned);
     }
 
-    const obfRegex =
-      /([a-zA-Z0-9._%+-]+)\s*(?:\[at\]|\(at\)|\sat\s)\s*([a-zA-Z0-9.-]+)\s*(?:\[dot\]|\(dot\)|\sdot\s|\.)\s*([a-zA-Z]{2,10})/gi;
-    while ((m = obfRegex.exec(text)) !== null) {
+    // Explicit bracketed at-obfuscation ("info [at] firma.com", "info (at) firma [dot] com")
+    const obfBracketRegex =
+      /([a-zA-Z0-9._%+-]+)\s*(?:\[at\]|\(at\)|\{at\})\s*([a-zA-Z0-9.-]+)\s*(?:\[dot\]|\(dot\)|\{dot\}|\sdot\s|\.)\s*([a-zA-Z]{2,10})/gi;
+    while ((m = obfBracketRegex.exec(text)) !== null) {
+      const assembled = `${m[1]}@${m[2]}.${m[3]}`.toLowerCase();
+      const cleaned = normalizeBusinessEmail(assembled);
+      if (cleaned) emails.add(cleaned);
+    }
+
+    // Plain-word "at" ONLY when paired with explicit obfuscated dot (never plain '.', which matches prose like "Visit us at domain.com")
+    const obfWordRegex =
+      /([a-zA-Z0-9._%+-]+)\s+at\s+([a-zA-Z0-9.-]+)\s*(?:\[dot\]|\(dot\)|\{dot\}|\sdot\s)\s*([a-zA-Z]{2,10})/gi;
+    while ((m = obfWordRegex.exec(text)) !== null) {
       const assembled = `${m[1]}@${m[2]}.${m[3]}`.toLowerCase();
       const cleaned = normalizeBusinessEmail(assembled);
       if (cleaned) emails.add(cleaned);
@@ -532,6 +545,15 @@ export async function extractContactFromWebsite(websiteUrl, lang = 'en', maxEmai
       if (extracted.phone) foundPhone = extracted.phone;
 
       if (allEmails.size < maxEmails) {
+        const normalizedCanonical = (() => {
+          try {
+            const u = new URL(normalized);
+            u.hash = '';
+            return u.origin + (u.pathname === '/' ? '' : u.pathname) + u.search;
+          } catch {
+            return normalized;
+          }
+        })();
         try {
           const $ = cheerio.load(html);
           $('a[href]').each((_, el) => {
@@ -543,14 +565,19 @@ export async function extractContactFromWebsite(websiteUrl, lang = 'en', maxEmai
               )
             ) {
               try {
-                const resolved = new URL(href, origin);
+                const resolved = new URL(href, normalized);
+                resolved.hash = '';
+                const canonical =
+                  resolved.origin +
+                  (resolved.pathname === '/' ? '' : resolved.pathname) +
+                  resolved.search;
                 if (
                   resolved.hostname === hostname &&
-                  resolved.protocol.startsWith('http') &&
-                  resolved.href !== normalized &&
+                  (resolved.protocol === 'http:' || resolved.protocol === 'https:') &&
+                  canonical !== normalizedCanonical &&
                   !/\.(pdf|jpg|png|zip|doc|docx|xls|xlsx)$/i.test(resolved.pathname)
                 ) {
-                  contactLinks.add(resolved.href);
+                  contactLinks.add(canonical);
                 }
               } catch {
                 // ignore
