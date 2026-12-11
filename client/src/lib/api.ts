@@ -130,6 +130,7 @@ export interface ScheduledSlot {
   id: number;
   campaign_id: number;
   campaign_name?: string;
+  campaign_status?: string;
   run_at: string;
   batch_size: number;
   spacing_seconds: number;
@@ -213,6 +214,7 @@ export interface DashboardData {
     email: string;
     scheduled_for: string;
     campaign_name: string;
+    campaign_status?: string;
   }>;
 }
 
@@ -281,11 +283,12 @@ export function setUnauthorizedHandler(fn: (() => void) | null) {
 }
 
 // Single-flight refresh promise so concurrent 401s coalesce into ONE POST /api/auth/refresh
-let refreshInFlight: Promise<boolean> | null = null;
+type RefreshOutcome = 'ok' | 'unauthorized' | 'transient_error';
+let refreshInFlight: Promise<RefreshOutcome> | null = null;
 
-async function refreshSession(): Promise<boolean> {
+async function refreshSession(): Promise<RefreshOutcome> {
   if (refreshInFlight) return refreshInFlight;
-  refreshInFlight = (async () => {
+  refreshInFlight = (async (): Promise<RefreshOutcome> => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15000);
     try {
@@ -298,9 +301,11 @@ async function refreshSession(): Promise<boolean> {
           'X-Requested-With': 'RotaMail',
         },
       });
-      return res.ok;
+      if (res.ok) return 'ok';
+      if (res.status === 401 || res.status === 403) return 'unauthorized';
+      return 'transient_error';
     } catch {
-      return false;
+      return 'transient_error';
     } finally {
       clearTimeout(timer);
       refreshInFlight = null;
@@ -342,12 +347,15 @@ async function request<T>(
   init?: RequestInit & { timeoutMs?: number }
 ): Promise<T> {
   let res = await fetchWithTimeout(path, init);
+  let refreshOutcome: RefreshOutcome | null = null;
 
-  // Seamless 15-minute JWT refresh + single retry before logging user out
+  // Seamless 15-minute JWT refresh + single retry; never force-logout on transient 502/503/network blips
   if (res.status === 401 && !path.startsWith('/api/auth/')) {
-    const refreshed = await refreshSession();
-    if (refreshed) {
+    refreshOutcome = await refreshSession();
+    if (refreshOutcome === 'ok') {
       res = await fetchWithTimeout(path, init);
+    } else if (refreshOutcome === 'transient_error') {
+      throw new Error('Sunucu geçici olarak yanıt vermedi; oturumun korundu, lütfen tekrar dene.');
     }
   }
 
@@ -364,9 +372,11 @@ async function request<T>(
 export async function downloadAuthenticatedFile(path: string, filename: string): Promise<void> {
   let res = await fetchWithTimeout(path, { method: 'GET', timeoutMs: 45000 });
   if (res.status === 401) {
-    const refreshed = await refreshSession();
-    if (refreshed) {
+    const outcome = await refreshSession();
+    if (outcome === 'ok') {
       res = await fetchWithTimeout(path, { method: 'GET', timeoutMs: 45000 });
+    } else if (outcome === 'transient_error') {
+      throw new Error('Sunucu geçici olarak yanıt vermedi; lütfen tekrar deneyin.');
     }
   }
   if (res.status === 401) {
@@ -385,7 +395,7 @@ export async function downloadAuthenticatedFile(path: string, filename: string):
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 30000);
 }
 
 export function safeHttpHref(raw: string | null | undefined): string | null {

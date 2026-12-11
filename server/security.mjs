@@ -300,6 +300,42 @@ export function clearFailedLogins(ip, email) {
   failedLoginTracker.delete(`${ip}|${String(email || '').toLowerCase()}`);
 }
 
+// Parse any valid IPv6 literal (including :: compression and trailing IPv4 dotted-quad) into 8 canonical 16-bit groups
+function parseIpv6Groups(raw) {
+  let s = raw.toLowerCase();
+  // Convert trailing embedded IPv4 (e.g. ::ffff:127.0.0.1 or 64:ff9b::169.254.169.254) into two hex groups
+  const lastColon = s.lastIndexOf(':');
+  if (lastColon !== -1 && s.slice(lastColon + 1).includes('.')) {
+    const v4 = s.slice(lastColon + 1);
+    if (!net.isIPv4(v4)) return null;
+    const p = v4.split('.').map(Number);
+    const hi = ((p[0] << 8) | p[1]).toString(16);
+    const lo = ((p[2] << 8) | p[3]).toString(16);
+    s = `${s.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && missing !== 0) return null;
+  if (halves.length === 2 && missing < 1) return null;
+
+  const full = [...left, ...Array(Math.max(0, missing)).fill('0'), ...right];
+  if (full.length !== 8) return null;
+  const groups = [];
+  for (const part of full) {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+    groups.push(parseInt(part, 16));
+  }
+  return groups;
+}
+
+function groupsToIpv4(hi, lo) {
+  return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+}
+
 // --- SSRF Protection for Public Web Crawler & Keep-Alive ---
 function isPrivateIp(rawIp) {
   if (!rawIp) return true;
@@ -311,29 +347,49 @@ function isPrivateIp(rawIp) {
     if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
     if (parts[0] === 192 && parts[1] === 168) return true;
     if (parts[0] === 192 && parts[1] === 0 && parts[2] === 0) return true;
+    if (parts[0] === 192 && parts[1] === 0 && parts[2] === 2) return true;
     if (parts[0] === 198 && (parts[1] === 18 || parts[1] === 19)) return true;
     if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
     if (parts[0] >= 224) return true;
     return false;
   }
   if (net.isIPv6(ip)) {
-    const lower = ip.toLowerCase();
-    if (lower === '::1' || lower === '::' || /^0*:0*:0*:0*:0*:0*:0*:[01]$/.test(lower)) return true;
-    if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // fc00::/7 ULA
-    if (/^fe[89ab][0-9a-f]:/.test(lower)) return true; // fe80::/10 link-local
-    if (lower.startsWith('ff')) return true; // ff00::/8 multicast
-    if (lower.startsWith('::ffff:')) {
-      const mapped = lower.slice(7);
-      if (net.isIPv4(mapped)) return isPrivateIp(mapped);
-      const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(mapped);
-      if (hexMatch) {
-        const hi = parseInt(hexMatch[1], 16);
-        const lo = parseInt(hexMatch[2], 16);
-        const v4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
-        return isPrivateIp(v4);
+    const g = parseIpv6Groups(ip);
+    if (!g) return true;
+    const allZeroPrefix6 = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+    // ::/128, ::1/128, and ::/96 (IPv4-compatible IPv6)
+    if (allZeroPrefix6) return true;
+    // ::ffff:0:0/96 (IPv4-mapped) -> validate embedded IPv4
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+      return isPrivateIp(groupsToIpv4(g[6], g[7]));
+    }
+    // ::ffff:0:0:0/96 (IPv4-translated)
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+      return isPrivateIp(groupsToIpv4(g[6], g[7]));
+    }
+    // 64:ff9b::/96 & 64:ff9b:1::/48 (NAT64 well-known & local-use)
+    if (g[0] === 0x0064 && g[1] === 0xff9b) {
+      if (g[2] === 0x0001) return true;
+      if (g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+        return isPrivateIp(groupsToIpv4(g[6], g[7]));
       }
+    }
+    // 100::/64 (Discard-Only RFC 6666)
+    if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+    // 2001::/32 (Teredo) & 2001:db8::/32 (Documentation) & 2001:10::/28 (ORCHID)
+    if (g[0] === 0x2001 && (g[1] === 0x0000 || g[1] === 0x0db8 || (g[1] & 0xfff0) === 0x0010)) {
       return true;
     }
+    // 2002::/16 (6to4 — embedded IPv4 in groups 1 & 2)
+    if (g[0] === 0x2002) {
+      return isPrivateIp(groupsToIpv4(g[1], g[2]));
+    }
+    // fc00::/7 (Unique Local Address)
+    if ((g[0] & 0xfe00) === 0xfc00) return true;
+    // fe80::/10 (Link-Local) & fec0::/10 (Deprecated Site-Local)
+    if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return true;
+    // ff00::/8 (Multicast)
+    if ((g[0] & 0xff00) === 0xff00) return true;
     return false;
   }
   return true;

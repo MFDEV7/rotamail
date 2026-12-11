@@ -68,6 +68,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
   const [discovering, setDiscovering] = useState(false);
   const nullPollCountRef = useRef(0);
   const loadLeadsRef = useRef<() => Promise<void>>(async () => {});
+  const hydratedCampaignIdRef = useRef<number>(0);
 
   const [leads, setLeads] = useState<Lead[]>([]);
   const [statusFilter, setStatusFilter] = useState('all');
@@ -103,44 +104,40 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       .catch(() => {});
   }, []);
 
+  // Ensure selectedCampaignId stays valid AND always hydrates keywords/cities/countries on first mount or campaign switch
   useEffect(() => {
     if (campaigns.length === 0) {
       if (selectedCampaignId !== 0) setSelectedCampaignId(0);
+      hydratedCampaignIdRef.current = 0;
       return;
     }
-    if (!selectedCampaignId || !campaigns.some((c) => c.id === selectedCampaignId)) {
-      const first = campaigns[0];
-      setSelectedCampaignId(first.id);
-      setKeywords(first.keywords || '');
-      setCities(first.cities || '');
-      if (first.countries) {
-        const parsed = first.countries
+    const activeCamp = campaigns.find((c) => c.id === selectedCampaignId) || campaigns[0];
+    if (activeCamp.id !== selectedCampaignId) {
+      setSelectedCampaignId(activeCamp.id);
+    }
+    if (hydratedCampaignIdRef.current !== activeCamp.id) {
+      hydratedCampaignIdRef.current = activeCamp.id;
+      setKeywords(activeCamp.keywords || '');
+      setCities(activeCamp.cities || '');
+      if (activeCamp.countries) {
+        const parsed = activeCamp.countries
           .split(',')
           .map((s) => s.trim().toUpperCase())
           .filter(Boolean);
-        if (parsed.length > 0) setSelectedCountries(parsed);
+        setSelectedCountries(parsed.length > 0 ? parsed : ['TR']);
+      } else {
+        setSelectedCountries(['TR']);
       }
     }
   }, [campaigns, selectedCampaignId]);
 
   const handleCampaignSelect = (id: number) => {
+    hydratedCampaignIdRef.current = 0;
     setSelectedCampaignId(id);
     setSelectedIds([]);
     setProgress(null);
     setDiscovering(false);
     nullPollCountRef.current = 0;
-    const camp = campaigns.find((c) => c.id === id);
-    if (camp) {
-      setKeywords(camp.keywords || '');
-      setCities(camp.cities || '');
-      if (camp.countries) {
-        const parsed = camp.countries
-          .split(',')
-          .map((s) => s.trim().toUpperCase())
-          .filter(Boolean);
-        setSelectedCountries(parsed.length > 0 ? parsed : ['TR']);
-      }
-    }
   };
 
   const countryNameMap = useMemo(
@@ -1010,12 +1007,32 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                           <Phone size={10} /> {lead.phone}
                         </span>
                       )}
+                      {(() => {
+                        const safeUrl = safeHttpHref(lead.website);
+                        return safeUrl ? (
+                          <a
+                            href={safeUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-accent hover:underline truncate max-w-[175px]"
+                          >
+                            {safeUrl.replace(/^https?:\/\/(www\.)?/i, '')}
+                            <ExternalLink size={10} />
+                          </a>
+                        ) : null;
+                      })()}
                       {lead.scheduled_for && lead.status !== 'sent' && (
                         <span className="font-mono text-accent">
                           Plan: {formatDateTimeTR(lead.scheduled_for)}
                         </span>
                       )}
                     </div>
+
+                    {lead.error_message && lead.status === 'failed' && (
+                      <div className="pl-6 text-[11.5px] text-danger break-words">
+                        Hata: {lead.error_message}
+                      </div>
+                    )}
 
                     <div className="flex items-center gap-1.5 pt-1 pl-6">
                       {lead.status !== 'sent' && lead.status !== 'unsubscribed' && (

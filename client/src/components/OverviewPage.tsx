@@ -70,7 +70,13 @@ export function OverviewPage({
     return () => {
       active = false;
     };
-  }, [statusFilter, search, dashboard?.metrics?.totalSent, dashboard?.metrics?.totalFailed]);
+  }, [
+    statusFilter,
+    search,
+    dashboard?.metrics?.totalSent,
+    dashboard?.metrics?.totalFailed,
+    dashboard?.recentLogs?.[0]?.id,
+  ]);
 
   const toggleScheduler = async () => {
     if (!dashboard) return;
@@ -383,8 +389,15 @@ export function OverviewPage({
                   {upcomingSlots.slice(0, 4).map((slot) => (
                     <div key={`slot-${slot.id}`} className="py-2.5 flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="text-[13px] font-semibold truncate">
-                          {slot.campaign_name}
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[13px] font-semibold truncate">
+                            {slot.campaign_name}
+                          </span>
+                          {slot.campaign_status && slot.campaign_status !== 'active' && (
+                            <span className="font-mono text-[9.5px] px-1.5 py-0.5 rounded bg-warning-soft text-warning shrink-0">
+                              Duraklatıldı
+                            </span>
+                          )}
                         </div>
                         <div className="text-[12px] text-muted truncate">
                           {slot.note || `${slot.batch_size} firma · ${slot.spacing_seconds} sn aralık`}

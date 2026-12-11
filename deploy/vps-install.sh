@@ -23,6 +23,8 @@ fi
 echo "=== 2/4: RotaMail dosyalari hazirlaniyor ==="
 mkdir -p "$APP_DIR"
 cp -r . "$APP_DIR/"
+mkdir -p "$APP_DIR/data"
+chown -R 1000:1000 "$APP_DIR/data"
 cd "$APP_DIR"
 
 echo "=== 3/4: Docker ile 7/24 servis baslatiliyor ==="

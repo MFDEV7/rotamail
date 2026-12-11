@@ -329,6 +329,13 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
                           >
                             {meta.label}
                           </span>
+                          {slot.campaign_status &&
+                            slot.campaign_status !== 'active' &&
+                            (slot.status === 'pending' || slot.status === 'running') && (
+                              <span className="font-mono text-[10.5px] font-medium px-2 py-0.5 rounded-full bg-warning-soft text-warning">
+                                Kampanya Duraklatıldı
+                              </span>
+                            )}
                         </div>
                         <div className="text-[13px] text-muted">
                           <strong className="text-ink">{slot.campaign_name}</strong> ·{' '}

@@ -132,6 +132,7 @@ export default function App() {
     }
     setDashboard(null);
     setCampaigns([]);
+    setSettings(null);
     setAuth({ initialized: true, authenticated: false, user: null });
   };
 

@@ -278,20 +278,32 @@ export async function initDatabase() {
       await dbRun('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)', key, JSON.stringify(val));
     }
 
-    // Recover any leads left in 'sending' status after an unexpected process restart
-    await dbRun(`UPDATE leads SET status = 'pending' WHERE status = 'sending'`).catch(() => {});
+    // Recover any leads left in 'sending' status after an unexpected process restart (preserving 'scheduled')
+    await dbRun(
+      `UPDATE leads
+       SET status = CASE WHEN scheduled_for IS NOT NULL AND scheduled_for != '' THEN 'scheduled' ELSE 'pending' END
+       WHERE status = 'sending'`
+    ).catch(() => {});
 
-    // If running on Render and keepalive_url is still empty, auto-populate it once
+    // One-time Render keep-alive bootstrap (never overrides explicit user disable after first boot!)
     if (renderAutoUrl) {
-      const existingUrl = await dbGet(`SELECT value FROM settings WHERE key = 'keepalive_url'`);
-      const parsed = existingUrl ? JSON.parse(existingUrl.value || '""') : '';
-      if (!parsed) {
+      const bootstrapped = await dbGet(
+        `SELECT value FROM settings WHERE key = 'keepalive_render_bootstrapped'`
+      );
+      if (!bootstrapped) {
+        const existingUrl = await dbGet(`SELECT value FROM settings WHERE key = 'keepalive_url'`);
+        const parsed = existingUrl ? JSON.parse(existingUrl.value || '""') : '';
+        if (!parsed) {
+          await dbRun(
+            `INSERT INTO settings (key, value) VALUES ('keepalive_url', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+            JSON.stringify(renderAutoUrl)
+          );
+          await dbRun(
+            `INSERT INTO settings (key, value) VALUES ('keepalive_enabled', 'true') ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+          );
+        }
         await dbRun(
-          `INSERT INTO settings (key, value) VALUES ('keepalive_url', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-          JSON.stringify(renderAutoUrl)
-        );
-        await dbRun(
-          `INSERT INTO settings (key, value) VALUES ('keepalive_enabled', 'true') ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+          `INSERT INTO settings (key, value) VALUES ('keepalive_render_bootstrapped', 'true') ON CONFLICT(key) DO UPDATE SET value = excluded.value`
         );
       }
     }
@@ -363,6 +375,31 @@ export async function getPublicSettings() {
   };
 }
 
+function sanitizeSettingValue(key, val) {
+  switch (key) {
+    case 'smtp_port': {
+      const n = Math.round(Number(val));
+      return Number.isFinite(n) ? Math.max(1, Math.min(65535, n)) : 587;
+    }
+    case 'global_daily_limit': {
+      const n = Math.round(Number(val));
+      return Number.isFinite(n) ? Math.max(1, Math.min(5000, n)) : 50;
+    }
+    case 'keepalive_interval_minutes': {
+      const n = Math.round(Number(val));
+      return Number.isFinite(n) ? Math.max(1, Math.min(1440, n)) : 10;
+    }
+    case 'smtp_secure':
+    case 'scheduler_enabled':
+    case 'include_unsubscribe_footer':
+    case 'keepalive_enabled':
+    case 'keepalive_run_scheduler':
+      return Boolean(val);
+    default:
+      return String(val ?? '').trim();
+  }
+}
+
 export async function saveSettings(partial) {
   for (const [key, val] of Object.entries(partial)) {
     if (!(key in DEFAULT_SETTINGS)) continue;
@@ -376,10 +413,11 @@ export async function saveSettings(partial) {
       );
       continue;
     }
+    const cleanVal = sanitizeSettingValue(key, val);
     await dbRun(
       'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
       key,
-      JSON.stringify(val)
+      JSON.stringify(cleanVal)
     );
   }
   return getPublicSettings();
@@ -396,12 +434,16 @@ export async function logSecurityEvent({ event, email = '', ip = '', userAgent =
     String(detail).slice(0, 300),
     new Date().toISOString()
   );
+  // Keep security_logs bounded (latest 500 entries)
+  await dbRun(
+    `DELETE FROM security_logs WHERE id NOT IN (SELECT id FROM security_logs ORDER BY id DESC LIMIT 500)`
+  ).catch(() => {});
 }
 
 export async function isEmailSuppressed(email) {
   const normalized = String(email || '').trim().toLowerCase();
   if (!normalized) return true;
-  const row = await dbGet('SELECT email FROM suppression_list WHERE email = ?', normalized);
+  const row = await dbGet('SELECT email FROM suppression_list WHERE LOWER(email) = ?', normalized);
   return Boolean(row);
 }
 

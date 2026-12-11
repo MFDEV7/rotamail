@@ -236,10 +236,10 @@ export async function dispatchEmailToLead({ campaign, lead }) {
       return { status: 'skipped', reason: 'Daha önce gönderildi (tek seferlik kuralı)' };
     }
 
-    // Atomic SQL claim so concurrent requests / scheduler ticks can never dispatch duplicates
+    // Atomic SQL claim (includes 'skipped' so users can manually send when single_send_only is disabled)
     const claimRes = await dbRun(
       `UPDATE leads SET status = 'sending'
-       WHERE id = ? AND status IN ('pending', 'scheduled', 'failed')`,
+       WHERE id = ? AND status IN ('pending', 'scheduled', 'failed', 'skipped')`,
       lead.id
     );
     if (claimRes.changes === 0) {
@@ -261,6 +261,8 @@ export async function dispatchEmailToLead({ campaign, lead }) {
     const { plain, html } = buildEmailBodies(renderedBody, settings);
 
     let transporter = null;
+    let smtpDelivered = false;
+    let sentMessageId = '';
     try {
       if (!settings.smtp_host || !settings.smtp_user || !settings.smtp_pass) {
         throw new Error('Gönderim için önce Ayarlar → SMTP sekmesinden e-posta hesabını bağla.');
@@ -280,42 +282,15 @@ export async function dispatchEmailToLead({ campaign, lead }) {
           'X-Auto-Response-Suppress': 'OOF, AutoReply',
         },
       });
-
-      await dbRun(
-        `UPDATE leads SET status = 'sent', sent_at = ?, error_message = NULL WHERE id = ?`,
-        now,
-        lead.id
-      );
-      await dbRun(
-        `UPDATE campaigns SET last_sent_at = ?, updated_at = ? WHERE id = ?`,
-        now,
-        now,
-        campaign.id
-      );
-      await dbRun(
-        `INSERT INTO dispatch_logs (
-          campaign_id, campaign_name, lead_id, company_name, recipient_email,
-          subject, body_preview, status, mode, message_id, sent_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'sent', 'live', ?, ?)`,
-        campaign.id,
-        campaign.name,
-        lead.id,
-        lead.company_name,
-        recipientEmail,
-        renderedSubject,
-        plain.slice(0, 1200),
-        info.messageId || '',
-        now
-      );
-
-      return { status: 'sent', mode: 'live', messageId: info.messageId };
+      smtpDelivered = true;
+      sentMessageId = info.messageId || '';
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       await dbRun(
         `UPDATE leads SET status = 'failed', error_message = ? WHERE id = ?`,
         errMsg,
         lead.id
-      );
+      ).catch(() => {});
       await dbRun(
         `INSERT INTO dispatch_logs (
           campaign_id, campaign_name, lead_id, company_name, recipient_email,
@@ -330,14 +305,47 @@ export async function dispatchEmailToLead({ campaign, lead }) {
         plain.slice(0, 1200),
         errMsg,
         now
-      );
+      ).catch(() => {});
       return { status: 'failed', mode: 'live', error: errMsg };
     } finally {
       transporter?.close();
     }
+
+    // Once SMTP succeeded, NEVER downgrade the lead back to 'failed' or 'pending' on transient DB errors!
+    if (smtpDelivered) {
+      await dbRun(
+        `UPDATE leads SET status = 'sent', sent_at = ?, error_message = NULL WHERE id = ?`,
+        now,
+        lead.id
+      ).catch((dbErr) => console.error('Post-SMTP lead status update error:', dbErr));
+      await dbRun(
+        `UPDATE campaigns SET last_sent_at = ?, updated_at = ? WHERE id = ?`,
+        now,
+        now,
+        campaign.id
+      ).catch((dbErr) => console.error('Post-SMTP campaign timestamp update error:', dbErr));
+      await dbRun(
+        `INSERT INTO dispatch_logs (
+          campaign_id, campaign_name, lead_id, company_name, recipient_email,
+          subject, body_preview, status, mode, message_id, sent_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'sent', 'live', ?, ?)`,
+        campaign.id,
+        campaign.name,
+        lead.id,
+        lead.company_name,
+        recipientEmail,
+        renderedSubject,
+        plain.slice(0, 1200),
+        sentMessageId,
+        now
+      ).catch((dbErr) => console.error('Post-SMTP dispatch log insert error:', dbErr));
+
+      return { status: 'sent', mode: 'live', messageId: sentMessageId };
+    }
   } catch (err) {
     if (claimed) {
-      await dbRun(`UPDATE leads SET status = 'pending' WHERE id = ? AND status = 'sending'`, lead.id).catch(
+      const fallbackStatus = lead.scheduled_for ? 'scheduled' : 'pending';
+      await dbRun(`UPDATE leads SET status = ? WHERE id = ? AND status = 'sending'`, fallbackStatus, lead.id).catch(
         () => {}
       );
     }

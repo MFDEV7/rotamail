@@ -116,7 +116,7 @@ function parseOptionalIsoDate(val) {
 
 function sanitizeHttpUrl(raw) {
   const s = String(raw || '').trim();
-  if (!s) return '';
+  if (!s || /\s/.test(s)) return '';
   let candidate = s;
   if (!/^[a-z][a-z0-9+.-]*:/i.test(candidate)) {
     candidate = `https://${candidate}`;
@@ -124,10 +124,65 @@ function sanitizeHttpUrl(raw) {
   try {
     const u = new URL(candidate);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    const host = u.hostname.toLowerCase();
+    // Require a real domain with TLD (reject single-word strings like "Almanya" or "DE")
+    if (!host || !host.includes('.') || host.startsWith('.') || host.endsWith('.')) return '';
     return u.href;
   } catch {
     return '';
   }
+}
+
+// Quote-aware CSV line parser supporting ; , | and tab delimiters without splitting inside quotes
+function parseCsvLine(line) {
+  const str = String(line || '');
+  const delimiters = [';', '\t', '|', ','];
+  let chosen = ';';
+  let bestCount = 0;
+  for (const delim of delimiters) {
+    let inQ = false;
+    let count = 0;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === '"') {
+        if (inQ && str[i + 1] === '"') {
+          i++;
+        } else {
+          inQ = !inQ;
+        }
+      } else if (!inQ && ch === delim) {
+        count++;
+      }
+    }
+    if (count > bestCount) {
+      bestCount = count;
+      chosen = delim;
+      if (delim === ';' || delim === '\t' || delim === '|') break;
+    }
+  }
+  if (bestCount === 0) return [str.trim().replace(/^"|"$/g, '')];
+
+  const fields = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === '"') {
+      if (inQuotes && str[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (!inQuotes && ch === chosen) {
+      fields.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  fields.push(cur.trim());
+  return fields;
 }
 
 function escapeCsvCell(val) {
@@ -255,6 +310,13 @@ async function getAuthenticatedUserFromRequest(req) {
 // sharing a just-rotated refresh token coalesce instead of falsely triggering reuse revocation.
 const recentRotations = new Map();
 
+function clearRecentRotationsForUser(userId) {
+  const uid = Number(userId);
+  for (const [k, v] of recentRotations.entries()) {
+    if (v.userId === uid) recentRotations.delete(k);
+  }
+}
+
 setInterval(() => {
   const cutoff = Date.now() - 15_000;
   for (const [k, v] of recentRotations.entries()) {
@@ -276,26 +338,19 @@ async function tryRotateRefreshToken(req, res) {
     if (cached && cached.tokenHash === incomingHash && Date.now() - cached.rotatedAt < 10_000) {
       const outcome = await cached.promise;
       if (!outcome) return null;
+      // Re-check that entry wasn't evicted by logout / revoke-all / change-password while awaiting!
+      if (!recentRotations.has(jti)) return null;
       setAuthCookies(res, req, outcome.accessToken, outcome.refreshToken);
       return outcome.user;
     }
 
-    const stored = await dbGet('SELECT * FROM refresh_tokens WHERE jti = ?', jti);
-    if (!stored) return null;
-
-    if (
-      stored.token_hash !== incomingHash ||
-      new Date(stored.expires_at).getTime() <= Date.now()
-    ) {
-      return null;
-    }
-
-    // 2. Register in-flight rotation promise synchronously BEFORE atomic SQL revoke
+    // 2. Register in-flight rotation promise SYNCHRONOUSLY BEFORE any await (eliminates Turso RTT race!)
     let resolveRotation;
     const rotationPromise = new Promise((r) => {
       resolveRotation = r;
     });
     const entry = {
+      userId: Number(payload.sub) || 0,
       tokenHash: incomingHash,
       rotatedAt: Date.now(),
       promise: rotationPromise,
@@ -303,6 +358,18 @@ async function tryRotateRefreshToken(req, res) {
     recentRotations.set(jti, entry);
 
     try {
+      const stored = await dbGet('SELECT * FROM refresh_tokens WHERE jti = ?', jti);
+      if (
+        !stored ||
+        stored.token_hash !== incomingHash ||
+        new Date(stored.expires_at).getTime() <= Date.now()
+      ) {
+        recentRotations.delete(jti);
+        resolveRotation(null);
+        return null;
+      }
+      entry.userId = Number(stored.user_id) || entry.userId;
+
       // Atomic single-winner revocation
       const revokeRes = await dbRun(
         'UPDATE refresh_tokens SET revoked = 1 WHERE jti = ? AND revoked = 0',
@@ -313,6 +380,7 @@ async function tryRotateRefreshToken(req, res) {
         // Truly revoked outside our grace window -> real token reuse attack!
         recentRotations.delete(jti);
         resolveRotation(null);
+        clearRecentRotationsForUser(stored.user_id);
         await dbRun('UPDATE users SET token_version = token_version + 1 WHERE id = ?', stored.user_id);
         await dbRun('UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?', stored.user_id);
         await logSecurityEvent({
@@ -567,7 +635,9 @@ app.post('/api/auth/logout', async (req, res) => {
   if (refreshToken) {
     try {
       const payload = verifyRefreshToken(refreshToken, DATA_DIR);
-      await dbRun('UPDATE refresh_tokens SET revoked = 1 WHERE jti = ?', String(payload.jti));
+      const jti = String(payload.jti);
+      recentRotations.delete(jti);
+      await dbRun('UPDATE refresh_tokens SET revoked = 1 WHERE jti = ?', jti);
     } catch {
       // ignore
     }
@@ -591,6 +661,7 @@ app.post('/api/auth/change-password', requireAuth, async (req, res) => {
   const newHash = hashPassword(newPassword);
   const nextVer = (user.token_version || 1) + 1;
 
+  clearRecentRotationsForUser(user.id);
   await dbRun(
     'UPDATE users SET password_hash = ?, token_version = ? WHERE id = ?',
     newHash,
@@ -617,6 +688,7 @@ app.post('/api/auth/change-password', requireAuth, async (req, res) => {
 });
 
 app.post('/api/auth/revoke-all', requireAuth, async (req, res) => {
+  clearRecentRotationsForUser(req.user.id);
   await dbRun('UPDATE users SET token_version = token_version + 1 WHERE id = ?', req.user.id);
   await dbRun('UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?', req.user.id);
   clearAuthCookies(res, req);
@@ -786,7 +858,7 @@ app.get('/api/dashboard', async (_req, res) => {
   const recentLogs = await dbAll(`SELECT * FROM dispatch_logs ORDER BY id DESC LIMIT 30`);
 
   const upcomingSlots = await dbAll(
-    `SELECT s.*, c.name AS campaign_name
+    `SELECT s.*, c.name AS campaign_name, c.status AS campaign_status
      FROM scheduled_slots s
      JOIN campaigns c ON c.id = s.campaign_id
      WHERE s.status IN ('pending', 'running')
@@ -795,7 +867,7 @@ app.get('/api/dashboard', async (_req, res) => {
   );
 
   const scheduledLeads = await dbAll(
-    `SELECT l.id, l.company_name, l.email, l.scheduled_for, c.name AS campaign_name
+    `SELECT l.id, l.company_name, l.email, l.scheduled_for, c.name AS campaign_name, c.status AS campaign_status
      FROM leads l
      JOIN campaigns c ON c.id = l.campaign_id
      WHERE l.status IN ('pending', 'scheduled')
@@ -870,6 +942,13 @@ app.post('/api/campaigns', async (req, res) => {
   if (startDateParsed.invalid || endDateParsed.invalid) {
     return res.status(400).json({ error: 'Geçersiz başlangıç veya bitiş tarihi formatı.' });
   }
+  if (
+    startDateParsed.value &&
+    endDateParsed.value &&
+    new Date(startDateParsed.value) > new Date(endDateParsed.value)
+  ) {
+    return res.status(400).json({ error: 'Başlangıç tarihi bitiş tarihinden sonra olamaz.' });
+  }
   const now = new Date().toISOString();
   const result = await dbRun(
     `INSERT INTO campaigns (
@@ -917,6 +996,19 @@ app.put('/api/campaigns/:id', async (req, res) => {
   const endDateParsed = parseOptionalIsoDate(b.end_date);
   if (startDateParsed.invalid || endDateParsed.invalid) {
     return res.status(400).json({ error: 'Geçersiz başlangıç veya bitiş tarihi formatı.' });
+  }
+  if (
+    startDateParsed.value &&
+    endDateParsed.value &&
+    new Date(startDateParsed.value) > new Date(endDateParsed.value)
+  ) {
+    return res.status(400).json({ error: 'Başlangıç tarihi bitiş tarihinden sonra olamaz.' });
+  }
+
+  const nextStartDate = startDateParsed.provided ? startDateParsed.value : existing.start_date;
+  const nextEndDate = endDateParsed.provided ? endDateParsed.value : existing.end_date;
+  if (nextStartDate && nextEndDate && new Date(nextStartDate) > new Date(nextEndDate)) {
+    return res.status(400).json({ error: 'Başlangıç tarihi bitiş tarihinden sonra olamaz.' });
   }
 
   const nextName = b.name !== undefined ? String(b.name || '').trim() : existing.name;
@@ -1233,7 +1325,7 @@ app.post('/api/leads/import-csv', async (req, res) => {
   const now = new Date().toISOString();
 
   for (const line of lines) {
-    const parts = line.split(/[;,|\t]/).map((p) => p.trim().replace(/^"|"$/g, ''));
+    const parts = parseCsvLine(line);
     const emailPart = parts.find((p) => p.includes('@'));
     const email = normalizeBusinessEmail(emailPart);
     if (!email || blocked.has(email)) {
@@ -1374,14 +1466,14 @@ app.post('/api/leads/bulk-action', async (req, res) => {
       affected += r.changes;
     } else if (action === 'schedule') {
       const r = await dbRun(
-        `UPDATE leads SET scheduled_for = ?, status = 'scheduled' WHERE id = ? AND status NOT IN ('sent', 'unsubscribed')`,
+        `UPDATE leads SET scheduled_for = ?, status = 'scheduled' WHERE id = ? AND status NOT IN ('sent', 'unsubscribed', 'sending')`,
         scheduleIso,
         id
       );
       affected += r.changes;
     } else if (action === 'reset_pending') {
       const r = await dbRun(
-        `UPDATE leads SET status = 'pending', scheduled_for = NULL, error_message = NULL WHERE id = ? AND status NOT IN ('sent', 'unsubscribed')`,
+        `UPDATE leads SET status = 'pending', scheduled_for = NULL, error_message = NULL WHERE id = ? AND status NOT IN ('sent', 'unsubscribed', 'sending')`,
         id
       );
       affected += r.changes;
@@ -1412,6 +1504,11 @@ app.put('/api/leads/:id', async (req, res) => {
   if (!existing) return res.status(404).json({ error: 'Kayıt bulunamadı.' });
 
   const b = req.body || {};
+  if (existing.status === 'sending' && (b.status !== undefined || b.scheduled_for !== undefined)) {
+    return res
+      .status(409)
+      .json({ error: 'Bu alıcıya şu an e-posta gönderiliyor; gönderim tamamlanana kadar durumu değiştirilemez.' });
+  }
   const schedParsed = parseOptionalIsoDate(b.scheduled_for);
   if (schedParsed.invalid) {
     return res.status(400).json({ error: 'Geçersiz planlama tarihi formatı.' });
@@ -1487,7 +1584,7 @@ app.post('/api/leads/:id/unsubscribe', async (req, res) => {
 // Calendar Scheduled Slots
 app.get('/api/schedule/slots', async (_req, res) => {
   const slots = await dbAll(
-    `SELECT s.*, c.name AS campaign_name
+    `SELECT s.*, c.name AS campaign_name, c.status AS campaign_status
      FROM scheduled_slots s
      JOIN campaigns c ON c.id = s.campaign_id
      ORDER BY datetime(s.run_at) ASC`
