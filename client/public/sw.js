@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rotamail-shell-v1';
+const CACHE_NAME = 'rotamail-shell-v2';
 const APP_SHELL = [
   '/',
   '/manifest.webmanifest',
@@ -40,11 +40,17 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((res) => {
-          const clone = res.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(request, clone)).catch(() => {});
+          if (res && res.status === 200) {
+            const clone = res.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(request, clone)).catch(() => {});
+          }
           return res;
         })
-        .catch(() => caches.match('/') || new Response('Çevrimdışı', { status: 503 }))
+        .catch(() =>
+          caches
+            .match('/')
+            .then((cached) => cached || new Response('Çevrimdışı', { status: 503 }))
+        )
     );
     return;
   }
@@ -61,7 +67,7 @@ self.addEventListener('fetch', (event) => {
             }
             return res;
           })
-          .catch(() => cached);
+          .catch(() => cached || new Response('', { status: 504 }));
         return cached || networkFetch;
       })
     );

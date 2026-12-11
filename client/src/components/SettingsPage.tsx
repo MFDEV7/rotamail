@@ -87,6 +87,7 @@ export function SettingsPage({
   const [testRecipient, setTestRecipient] = useState('');
   const [showGmailGuide, setShowGmailGuide] = useState(false);
   const [newSuppressEmail, setNewSuppressEmail] = useState('');
+  const [loadError, setLoadError] = useState('');
 
   // Change password state
   const [currentPw, setCurrentPw] = useState('');
@@ -94,6 +95,7 @@ export function SettingsPage({
   const [changingPw, setChangingPw] = useState(false);
 
   const loadAll = async () => {
+    setLoadError('');
     const [res, sup, sec, ka] = await Promise.all([
       api.getSettings(),
       api.getSuppression(),
@@ -101,18 +103,20 @@ export function SettingsPage({
       api.getKeepAliveStatus(),
     ]);
     setSettings(res.settings);
-    setPresets(res.presets);
-    setSuppression(sup);
-    setSecurityLogs(sec);
+    setPresets(res.presets || {});
+    setSuppression(Array.isArray(sup) ? sup : []);
+    setSecurityLogs(Array.isArray(sec) ? sec : []);
     setKeepAlive(ka);
-    setPingForm(ka.config);
-    if (!testRecipient && (res.settings.smtp_user || user?.email)) {
+    if (ka?.config) setPingForm(ka.config);
+    if (!testRecipient && (res.settings?.smtp_user || user?.email)) {
       setTestRecipient(res.settings.smtp_user || user?.email || '');
     }
   };
 
   useEffect(() => {
-    loadAll().catch(() => {});
+    loadAll().catch((err) => {
+      setLoadError(err instanceof Error ? err.message : 'Ayarlar yüklenemedi.');
+    });
   }, []);
 
   const handlePresetChange = (provider: string) => {
@@ -245,8 +249,12 @@ export function SettingsPage({
     ) {
       return;
     }
-    await api.revokeAllSessions();
-    onLogout();
+    try {
+      await api.revokeAllSessions();
+      onLogout();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Oturumlar kapatılamadı', 'err');
+    }
   };
 
   const handleAddSuppression = async (e: React.FormEvent) => {
@@ -269,6 +277,25 @@ export function SettingsPage({
   };
 
   if (!settings) {
+    if (loadError) {
+      return (
+        <div className="ledger-card p-6 space-y-3 border-l-4 border-l-danger">
+          <div className="font-semibold text-ink">Ayarlar yüklenemedi</div>
+          <div className="text-[13px] text-muted">{loadError}</div>
+          <button
+            type="button"
+            onClick={() =>
+              loadAll().catch((err) =>
+                setLoadError(err instanceof Error ? err.message : 'Ayarlar yüklenemedi.')
+              )
+            }
+            className="btn-primary text-[13px]"
+          >
+            Tekrar Dene
+          </button>
+        </div>
+      );
+    }
     return <div className="h-64 ledger-card animate-pulse" />;
   }
 
@@ -988,9 +1015,13 @@ export function SettingsPage({
                   <button
                     type="button"
                     onClick={async () => {
-                      await api.removeSuppression(item.email);
-                      onToast(`${item.email} kara listeden çıkarıldı.`);
-                      loadAll();
+                      try {
+                        await api.removeSuppression(item.email);
+                        onToast(`${item.email} kara listeden çıkarıldı.`);
+                        loadAll().catch(() => {});
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : 'İşlem başarısız', 'err');
+                      }
                     }}
                     className="p-1.5 text-muted hover:text-danger"
                   >

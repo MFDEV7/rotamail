@@ -15,6 +15,7 @@ import { CampaignsPage } from './components/CampaignsPage';
 import { SchedulePage } from './components/SchedulePage';
 import { SettingsPage } from './components/SettingsPage';
 import { LoginGate } from './components/LoginGate';
+import { ErrorBoundary } from './components/ErrorBoundary';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>(() => {
@@ -139,58 +140,60 @@ export default function App() {
         onToggleDark={() => setDark((d) => !d)}
         smtpConfigured={dashboard?.smtpConfigured ?? false}
         schedulerEnabled={dashboard?.schedulerEnabled ?? true}
-        pendingCount={dashboard?.metrics.pendingLeads || 0}
+        pendingCount={dashboard?.metrics?.pendingLeads || 0}
         authEnabled
         onLogout={handleLogout}
         onToast={showToast}
       />
 
       <main className="flex-1 min-w-0 px-4 pt-5 pb-24 sm:px-8 sm:pt-8 lg:pb-8 max-w-[1440px]">
-        {activeTab === 'overview' && (
-          <OverviewPage
-            dashboard={dashboard}
-            loading={loading}
-            onRefresh={refreshAll}
-            onNavigate={handleSelectTab}
-            onToast={showToast}
-          />
-        )}
+        <ErrorBoundary key={activeTab} scope={activeTab === 'leads' ? 'Hedef Kitle Bulucu' : activeTab === 'overview' ? 'Operasyon Özeti' : activeTab === 'campaigns' ? 'Kampanyalar' : activeTab === 'schedule' ? 'Takvim Planlama' : 'Ayarlar'} onReset={refreshAll}>
+          {activeTab === 'overview' && (
+            <OverviewPage
+              dashboard={dashboard}
+              loading={loading}
+              onRefresh={refreshAll}
+              onNavigate={handleSelectTab}
+              onToast={showToast}
+            />
+          )}
 
-        {activeTab === 'leads' && (
-          <LeadsPage
-            campaigns={campaigns}
-            onGlobalRefresh={refreshAll}
-            onToast={showToast}
-          />
-        )}
+          {activeTab === 'leads' && (
+            <LeadsPage
+              campaigns={campaigns}
+              onGlobalRefresh={refreshAll}
+              onToast={showToast}
+            />
+          )}
 
-        {activeTab === 'campaigns' && (
-          <CampaignsPage
-            campaigns={campaigns}
-            unsubscribeText={settings?.unsubscribe_text || ''}
-            includeUnsubscribe={settings?.include_unsubscribe_footer ?? true}
-            onRefresh={refreshAll}
-            onToast={showToast}
-          />
-        )}
+          {activeTab === 'campaigns' && (
+            <CampaignsPage
+              campaigns={campaigns}
+              unsubscribeText={settings?.unsubscribe_text || ''}
+              includeUnsubscribe={settings?.include_unsubscribe_footer ?? true}
+              onRefresh={refreshAll}
+              onToast={showToast}
+            />
+          )}
 
-        {activeTab === 'schedule' && (
-          <SchedulePage
-            campaigns={campaigns}
-            onRefresh={refreshAll}
-            onToast={showToast}
-          />
-        )}
+          {activeTab === 'schedule' && (
+            <SchedulePage
+              campaigns={campaigns}
+              onRefresh={refreshAll}
+              onToast={showToast}
+            />
+          )}
 
-        {activeTab === 'settings' && (
-          <SettingsPage
-            campaigns={campaigns}
-            user={auth.user}
-            onRefresh={refreshAll}
-            onLogout={handleLogout}
-            onToast={showToast}
-          />
-        )}
+          {activeTab === 'settings' && (
+            <SettingsPage
+              campaigns={campaigns}
+              user={auth.user}
+              onRefresh={refreshAll}
+              onLogout={handleLogout}
+              onToast={showToast}
+            />
+          )}
+        </ErrorBoundary>
       </main>
 
       {toast && (

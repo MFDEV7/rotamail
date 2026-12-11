@@ -63,13 +63,13 @@ export function OverviewPage({
     api
       .getLogs({ status: statusFilter, search })
       .then((rows) => {
-        if (active) setLogs(rows);
+        if (active) setLogs(Array.isArray(rows) ? rows : []);
       })
       .catch(() => {});
     return () => {
       active = false;
     };
-  }, [statusFilter, search, dashboard?.metrics.totalSent, dashboard?.metrics.totalFailed]);
+  }, [statusFilter, search, dashboard?.metrics?.totalSent, dashboard?.metrics?.totalFailed]);
 
   const toggleScheduler = async () => {
     if (!dashboard) return;
@@ -112,12 +112,27 @@ export function OverviewPage({
     );
   }
 
-  const { metrics, dailySeries, upcomingSlots, scheduledLeads } = dashboard;
+  const metrics = dashboard.metrics || {
+    monthSent: 0,
+    prevMonthSent: 0,
+    todaySent: 0,
+    globalDailyLimit: 50,
+    totalSent: 0,
+    totalFailed: 0,
+    successRate: 100,
+    totalLeads: 0,
+    pendingLeads: 0,
+    activeCampaigns: 0,
+    totalCampaigns: 0,
+  };
+  const dailySeries = Array.isArray(dashboard.dailySeries) ? dashboard.dailySeries : [];
+  const upcomingSlots = Array.isArray(dashboard.upcomingSlots) ? dashboard.upcomingSlots : [];
+  const scheduledLeads = Array.isArray(dashboard.scheduledLeads) ? dashboard.scheduledLeads : [];
   const dailyPct = Math.min(
     100,
-    Math.round((metrics.todaySent / Math.max(1, metrics.globalDailyLimit)) * 100)
+    Math.round(((metrics.todaySent || 0) / Math.max(1, metrics.globalDailyLimit || 1)) * 100)
   );
-  const deltaMonth = metrics.monthSent - metrics.prevMonthSent;
+  const deltaMonth = (metrics.monthSent || 0) - (metrics.prevMonthSent || 0);
 
   return (
     <div className="space-y-6">
@@ -300,11 +315,11 @@ export function OverviewPage({
             </div>
 
             <div className="text-[13.5px] leading-relaxed text-ink">
-              {dashboard.schedulerState.lastAction}
+              {dashboard.schedulerState?.lastAction || 'Zamanlayıcı hazır'}
             </div>
 
             <div className="text-[11px] font-mono text-muted">
-              Son kontrol: {formatDateTimeTR(dashboard.schedulerState.lastTickAt)}
+              Son kontrol: {formatDateTimeTR(dashboard.schedulerState?.lastTickAt)}
             </div>
 
             <div className="flex items-center gap-2 pt-1">
@@ -426,7 +441,7 @@ export function OverviewPage({
         <div className="p-4 sm:p-5">
           <div className="kicker mb-1">Teslim Başarısı</div>
           <div className="font-display text-2xl sm:text-3xl font-bold tabular-nums">
-            %{metrics.successRate.toLocaleString('tr-TR')}
+            %{Number(metrics.successRate ?? 100).toLocaleString('tr-TR')}
           </div>
           <div className="text-[12px] text-muted mt-0.5">
             {formatNumberTR(metrics.totalFailed)} hatalı deneme

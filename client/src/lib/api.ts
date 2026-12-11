@@ -227,10 +227,53 @@ export interface DiscoveryProgress {
   leadsAdded: number;
   duplicatesSkipped: number;
   invalidSkipped: number;
-  sources?: { wikidata: number; overpass: number; nominatim: number };
+  countriesTotal?: number;
+  countriesScanned?: number;
+  sources?: { wikidata: number; overpass: number; nominatim: number; web?: number };
   recentLogs: Array<{ time: string; message: string }>;
   startedAt: string;
   finishedAt: string | null;
+}
+
+export function normalizeDiscoveryProgress(
+  raw: Partial<DiscoveryProgress> | null | undefined,
+  fallbackCampaignId = 0
+): DiscoveryProgress | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rawSources = raw.sources && typeof raw.sources === 'object' ? raw.sources : undefined;
+  return {
+    runId: Number(raw.runId) || 0,
+    campaignId: Number(raw.campaignId) || fallbackCampaignId,
+    status:
+      raw.status === 'running' ||
+      raw.status === 'completed' ||
+      raw.status === 'failed' ||
+      raw.status === 'cancelled'
+        ? raw.status
+        : 'running',
+    stage: typeof raw.stage === 'string' && raw.stage.trim() ? raw.stage : 'Tarama hazırlanıyor...',
+    candidatesFound: Number(raw.candidatesFound) || 0,
+    sitesScanned: Number(raw.sitesScanned) || 0,
+    leadsAdded: Number(raw.leadsAdded) || 0,
+    duplicatesSkipped: Number(raw.duplicatesSkipped) || 0,
+    invalidSkipped: Number(raw.invalidSkipped) || 0,
+    countriesTotal: raw.countriesTotal != null ? Number(raw.countriesTotal) || 0 : undefined,
+    countriesScanned: raw.countriesScanned != null ? Number(raw.countriesScanned) || 0 : undefined,
+    sources: {
+      wikidata: Number(rawSources?.wikidata) || 0,
+      overpass: Number(rawSources?.overpass) || 0,
+      nominatim: Number(rawSources?.nominatim) || 0,
+      web: Number(rawSources?.web) || 0,
+    },
+    recentLogs: Array.isArray(raw.recentLogs)
+      ? raw.recentLogs.filter(
+          (l): l is { time: string; message: string } =>
+            Boolean(l) && typeof l.message === 'string'
+        )
+      : [],
+    startedAt: typeof raw.startedAt === 'string' ? raw.startedAt : new Date().toISOString(),
+    finishedAt: typeof raw.finishedAt === 'string' ? raw.finishedAt : null,
+  };
 }
 
 let unauthorizedHandler: (() => void) | null = null;
@@ -238,16 +281,35 @@ export function setUnauthorizedHandler(fn: (() => void) | null) {
   unauthorizedHandler = fn;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'RotaMail',
-      ...(init?.headers || {}),
-    },
-    ...init,
-  });
+async function request<T>(
+  path: string,
+  init?: RequestInit & { timeoutMs?: number }
+): Promise<T> {
+  const timeoutMs = init?.timeoutMs ?? 35000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      credentials: 'include',
+      ...init,
+      signal: init?.signal || controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'RotaMail',
+        ...(init?.headers || {}),
+      },
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('Sunucu yanıt süresi aşıldı. Sunucu uyanıyor olabilir; lütfen tekrar deneyin.');
+    }
+    throw new Error('Sunucuya bağlanılamadı. İnternet bağlantınızı kontrol edip tekrar deneyin.');
+  } finally {
+    clearTimeout(timer);
+  }
+
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && !path.startsWith('/api/auth/')) {
     unauthorizedHandler?.();
@@ -376,17 +438,20 @@ export const api = {
     cities: string;
     countries: string[];
     maxLeads: number;
+    multiEmailPerCompany?: boolean;
   }) =>
     request<{ started?: boolean; alreadyRunning?: boolean; state: DiscoveryProgress }>(
       '/api/discovery/start',
-      { method: 'POST', body: JSON.stringify(body) }
+      { method: 'POST', body: JSON.stringify(body), timeoutMs: 25000 }
     ),
   cancelDiscovery: (campaignId: number) =>
     request<{ ok: boolean; cancelled: boolean }>(`/api/discovery/cancel/${campaignId}`, {
       method: 'POST',
     }),
   getDiscoveryStatus: (campaignId: number) =>
-    request<{ state: DiscoveryProgress | null }>(`/api/discovery/status/${campaignId}`),
+    request<{ state: DiscoveryProgress | null }>(`/api/discovery/status/${campaignId}`, {
+      timeoutMs: 15000,
+    }),
 
   // Schedule
   getSlots: () => request<ScheduledSlot[]>('/api/schedule/slots'),
@@ -469,4 +534,11 @@ export function toLocalDateTimeInput(iso: string | null | undefined) {
   if (Number.isNaN(d.getTime())) return '';
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function toSafeIsoDate(localInput: string | null | undefined): string | null {
+  if (!localInput || !String(localInput).trim()) return null;
+  const d = new Date(localInput);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString();
 }

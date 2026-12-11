@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Pause,
@@ -59,6 +59,7 @@ export function CampaignsPage({
 }: CampaignsPageProps) {
   const [selectedId, setSelectedId] = useState<number | 'new'>(campaigns[0]?.id || 'new');
   const [saving, setSaving] = useState(false);
+  const hydratedKeyRef = useRef<string>('');
 
   const [form, setForm] = useState({
     name: '',
@@ -73,8 +74,11 @@ export function CampaignsPage({
     auto_discover_interval_hours: 24,
   });
 
+  // Sync form only when switching selected campaign (or first load), never wiping unsaved edits on 15s background polling
   useEffect(() => {
     if (selectedId === 'new') {
+      if (hydratedKeyRef.current === 'new') return;
+      hydratedKeyRef.current = 'new';
       setForm({
         name: '',
         company_name: '',
@@ -92,15 +96,21 @@ export function CampaignsPage({
 
     const found = campaigns.find((c) => c.id === selectedId) || campaigns[0];
     if (found) {
-      if (found.id !== selectedId) setSelectedId(found.id);
+      if (found.id !== selectedId) {
+        setSelectedId(found.id);
+        return;
+      }
+      const key = `camp-${found.id}`;
+      if (hydratedKeyRef.current === key) return;
+      hydratedKeyRef.current = key;
       setForm({
-        name: found.name,
-        company_name: found.company_name,
-        sector: found.sector,
-        keywords: found.keywords,
-        cities: found.cities,
-        subject: found.subject,
-        body_text: found.body_text,
+        name: found.name || '',
+        company_name: found.company_name || '',
+        sector: found.sector || '',
+        keywords: found.keywords || '',
+        cities: found.cities || '',
+        subject: found.subject || '',
+        body_text: found.body_text || '',
         single_send_only: Boolean(found.single_send_only),
         auto_discover: Boolean(found.auto_discover),
         auto_discover_interval_hours: found.auto_discover_interval_hours || 24,

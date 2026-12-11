@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   CalendarClock,
   Clock,
@@ -13,6 +13,7 @@ import {
   type ScheduledSlot,
   formatDateTimeTR,
   toLocalDateTimeInput,
+  toSafeIsoDate,
 } from '@/lib/api';
 
 interface SchedulePageProps {
@@ -59,11 +60,12 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
     end_date: '',
   });
   const [savingDrip, setSavingDrip] = useState(false);
+  const hydratedCampIdRef = useRef<number>(0);
 
   const loadSlots = async () => {
     try {
       const rows = await api.getSlots();
-      setSlots(rows);
+      setSlots(Array.isArray(rows) ? rows : []);
     } catch {
       // ignore
     }
@@ -80,9 +82,12 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
     }
   }, [campaigns, selectedCampaignId]);
 
+  // Only hydrate drip form when switching selected campaign (never overwrite unsaved edits on 15s polling)
   useEffect(() => {
+    if (!selectedCampaignId || hydratedCampIdRef.current === selectedCampaignId) return;
     const camp = campaigns.find((c) => c.id === selectedCampaignId);
     if (camp) {
+      hydratedCampIdRef.current = camp.id;
       setDripForm({
         schedule_mode: camp.schedule_mode,
         interval_minutes: camp.interval_minutes,
@@ -97,10 +102,19 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
 
   const handleAddSlot = async (e: React.FormEvent) => {
     e.preventDefault();
+    const runAtIso = toSafeIsoDate(slotForm.run_at);
+    if (!runAtIso) {
+      onToast('Lütfen geçerli bir gönderim tarihi ve saati seçin.', 'err');
+      return;
+    }
+    if (!slotForm.campaign_id) {
+      onToast('Lütfen önce bir kampanya seçin.', 'err');
+      return;
+    }
     try {
       await api.createSlot({
         campaign_id: Number(slotForm.campaign_id),
-        run_at: new Date(slotForm.run_at).toISOString(),
+        run_at: runAtIso,
         batch_size: Number(slotForm.batch_size),
         spacing_seconds: Number(slotForm.spacing_seconds),
         note: slotForm.note,
@@ -115,15 +129,22 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
   };
 
   const handleDeleteSlot = async (id: number) => {
-    await api.deleteSlot(id);
-    onToast('Planlanmış gönderim takvimden kaldırıldı.');
-    loadSlots();
-    onRefresh();
+    try {
+      await api.deleteSlot(id);
+      onToast('Planlanmış gönderim takvimden kaldırıldı.');
+      loadSlots();
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Takvim kaydı silinemedi', 'err');
+    }
   };
 
   const handleSaveDrip = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedCampaignId) return;
+    if (!selectedCampaignId) {
+      onToast('Lütfen önce bir kampanya seçin.', 'err');
+      return;
+    }
     setSavingDrip(true);
     try {
       await api.updateCampaign(selectedCampaignId, {
@@ -132,8 +153,8 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
         daily_limit: Number(dripForm.daily_limit),
         send_window_start: dripForm.send_window_start,
         send_window_end: dripForm.send_window_end,
-        start_date: dripForm.start_date ? new Date(dripForm.start_date).toISOString() : null,
-        end_date: dripForm.end_date ? new Date(dripForm.end_date).toISOString() : null,
+        start_date: toSafeIsoDate(dripForm.start_date),
+        end_date: toSafeIsoDate(dripForm.end_date),
       });
       onToast('Otomatik gönderim aralık ve tarih kuralları güncellendi.');
       onRefresh();
@@ -146,13 +167,17 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
 
   const handleToggleSelectedCampaign = async () => {
     if (!selectedCampaignId) return;
-    const updated = await api.toggleCampaign(selectedCampaignId);
-    onToast(
-      updated.status === 'active'
-        ? 'Kampanya aktif edildi — belirlenen planlara göre gönderim başlayacak.'
-        : 'Kampanya duraklatıldı.'
-    );
-    onRefresh();
+    try {
+      const updated = await api.toggleCampaign(selectedCampaignId);
+      onToast(
+        updated.status === 'active'
+          ? 'Kampanya aktif edildi — belirlenen planlara göre gönderim başlayacak.'
+          : 'Kampanya duraklatıldı.'
+      );
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Kampanya durumu güncellenemedi', 'err');
+    }
   };
 
   const selectedCampaign = campaigns.find((c) => c.id === selectedCampaignId);

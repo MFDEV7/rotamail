@@ -26,7 +26,7 @@ import {
   cancelLeadDiscovery,
   isValidBusinessEmail,
   normalizeCountryCodes,
-  runLeadDiscovery,
+  startLeadDiscoveryJob,
   verifyEmailMx,
 } from './leadFinder.mjs';
 import {
@@ -856,30 +856,54 @@ app.get('/api/discovery/countries', (_req, res) => {
   res.json({ countries: COUNTRIES, groups: COUNTRY_GROUPS });
 });
 
-app.post('/api/discovery/start', discoveryLimiter, (req, res) => {
-  const { campaignId, keywords, cities, countries, maxLeads } = req.body || {};
-  const cid = Number(campaignId);
-  if (!cid) return res.status(400).json({ error: 'Kampanya seçimi gerekli.' });
+app.post('/api/discovery/start', discoveryLimiter, async (req, res) => {
+  try {
+    const { campaignId, keywords, cities, countries, maxLeads, multiEmailPerCompany } =
+      req.body || {};
+    const cid = Number(campaignId);
+    if (!cid) return res.status(400).json({ error: 'Kampanya seçimi gerekli.' });
 
-  const existing = activeDiscoveryState.get(cid);
-  if (existing && existing.status === 'running') {
-    return res.json({ alreadyRunning: true, state: existing });
-  }
+    const existing = activeDiscoveryState.get(cid);
+    if (existing && existing.status === 'running') {
+      return res.json({ alreadyRunning: true, state: existing });
+    }
 
-  runLeadDiscovery({
-    campaignId: cid,
-    keywords,
-    cities,
-    countries: countries ? normalizeCountryCodes(countries) : undefined,
-    maxLeads: Math.min(250, Math.max(5, Number(maxLeads) || 40)),
-  }).catch(() => {});
+    const campaign = await dbGet('SELECT * FROM campaigns WHERE id = ?', cid);
+    if (!campaign) {
+      return res.status(404).json({ error: 'Seçilen kampanya bulunamadı.' });
+    }
 
-  setTimeout(() => {
+    const resolvedKeywords = String(
+      keywords !== undefined ? keywords : campaign.keywords || ''
+    ).trim();
+    if (!resolvedKeywords) {
+      return res
+        .status(400)
+        .json({ error: 'Arama başlatmak için en az bir sektör veya anahtar kelime girin.' });
+    }
+
+    const { progress, promise } = startLeadDiscoveryJob({
+      campaign,
+      keywords: resolvedKeywords,
+      cities,
+      countries: countries ? normalizeCountryCodes(countries) : undefined,
+      maxLeads: Math.min(500, Math.max(5, Number(maxLeads) || 60)),
+      multiEmailPerCompany: multiEmailPerCompany !== false,
+    });
+
+    promise.catch((err) => {
+      console.error('Arka plan keşif hatası:', err);
+    });
+
     res.json({
       started: true,
-      state: activeDiscoveryState.get(cid) || { status: 'running', campaignId: cid },
+      state: progress,
     });
-  }, 150);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Tarama başlatılırken sunucu hatası oluştu.',
+    });
+  }
 });
 
 app.post('/api/discovery/cancel/:campaignId', (req, res) => {
@@ -937,7 +961,7 @@ app.get('/api/leads', async (req, res) => {
      JOIN campaigns c ON c.id = l.campaign_id
      ${where}
      ORDER BY l.id DESC
-     LIMIT 500`,
+     LIMIT 2000`,
     ...params
   );
 
@@ -1405,9 +1429,18 @@ app.delete('/api/suppression/:email', async (req, res) => {
 
 // Serve built React frontend + PWA files
 if (fs.existsSync(CLIENT_DIST)) {
-  app.use(express.static(CLIENT_DIST));
+  app.use(
+    express.static(CLIENT_DIST, {
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        }
+      },
+    })
+  );
   app.get('/{*splat}', (req, res, next) => {
     if (req.path.startsWith('/api')) return next();
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.sendFile(path.join(CLIENT_DIST, 'index.html'));
   });
 }

@@ -1,6 +1,6 @@
 import dns from 'node:dns/promises';
 import * as cheerio from 'cheerio';
-import { dbGet, dbRun, isEmailSuppressed } from './db.mjs';
+import { dbAll, dbGet, dbRun } from './db.mjs';
 import { isSafePublicUrl } from './security.mjs';
 import {
   COUNTRIES,
@@ -12,7 +12,7 @@ import {
 export { COUNTRIES, COUNTRY_GROUPS };
 
 const USER_AGENT =
-  'RotaMail-GlobalContactDiscovery/2.0 (+https://rotamail.local; public B2B directory scanner)';
+  'RotaMail-GlobalContactDiscovery/3.0 (+https://rotamail.local; public B2B directory scanner)';
 
 const BLOCKED_EMAIL_DOMAINS = new Set([
   'example.com',
@@ -46,6 +46,69 @@ const BLOCKED_EMAIL_DOMAINS = new Set([
   'email.com',
   'test.com',
   'localhost',
+  'duckduckgo.com',
+  'wikipedia.org',
+  'wikimedia.org',
+  'wikidata.org',
+  'openstreetmap.org',
+  'amazon.com',
+  'amazonaws.com',
+  'godaddy.com',
+  'squarespace.com',
+  'shopify.com',
+  'mailchimp.com',
+  'hubspot.com',
+  'zendesk.com',
+  'intercom.io',
+  'crisp.chat',
+  'tawk.to',
+]);
+
+const SKIPPED_WEB_HOSTS = new Set([
+  'facebook.com',
+  'instagram.com',
+  'twitter.com',
+  'x.com',
+  'linkedin.com',
+  'youtube.com',
+  'tiktok.com',
+  'pinterest.com',
+  'wikipedia.org',
+  'wikidata.org',
+  'yelp.com',
+  'tripadvisor.com',
+  'indeed.com',
+  'glassdoor.com',
+  'amazon.com',
+  'ebay.com',
+  'alibaba.com',
+  'aliexpress.com',
+  'reddit.com',
+  'quora.com',
+  'medium.com',
+  'crunchbase.com',
+  'zoominfo.com',
+  'dnb.com',
+  'bloomberg.com',
+  'reuters.com',
+  'forbes.com',
+  'yellowpages.com',
+  'kompass.com',
+  'europages.com',
+  'europages.co.uk',
+  'duckduckgo.com',
+  'google.com',
+  'bing.com',
+  'yahoo.com',
+  'apple.com',
+  'play.google.com',
+  'apps.apple.com',
+  'github.com',
+  'trustpilot.com',
+  'clutch.co',
+  'goodfirms.co',
+  'mapquest.com',
+  'foursquare.com',
 ]);
 
 const BLOCKED_EMAIL_PREFIXES = [
@@ -67,16 +130,44 @@ const BLOCKED_EMAIL_PREFIXES = [
   'hostmaster',
   'unsubscribe',
   'bounce',
+  'careers',
+  'career',
+  'jobs',
+  'job',
+  'ik',
+  'hr',
+  'insankaynaklari',
+  'recruitment',
+  'recruiting',
+  'press',
+  'media',
+  'investor',
+  'investors',
+  'legal',
+  'compliance',
+  'billing',
+  'invoice',
+  'invoices',
+  'muhasebe',
+  'accounting',
 ];
+
+const HIGH_VALUE_LOCAL_REGEX =
+  /^(info|iletisim|satis|sales|operasyon|operations|operation|teklif|lojistik|logistics|freight|shipping|dispatch|export|import|hello|contact|kontakt|vertrieb|spedizioni|commercial|business|office|ofis|kurumsal|rfq|quote|quotes|cargo|chartering|enquiry|inquiry|mail|trade|partner|partners|partnership|cooperation|agency|acente|customs|gumruk|supply|booking|bookings|ocean|air|road|sea|forwarding|forwarder|customerservice|cs|support|desk)$/i;
 
 export const activeDiscoveryState = new Map();
 const cancelTokens = new Map();
+const discoveryWaveCounter = new Map();
 
 export function cancelLeadDiscovery(campaignId) {
   const cid = Number(campaignId);
   const ctrl = cancelTokens.get(cid);
   if (ctrl) {
     ctrl.cancelled = true;
+    const state = activeDiscoveryState.get(cid);
+    if (state && state.status === 'running') {
+      state.stage = 'Tarama durduruluyor; bulunan firmalar kaydediliyor...';
+    }
     return true;
   }
   return false;
@@ -87,7 +178,7 @@ function sleep(ms) {
 }
 
 function escapeOverpassRegex(str) {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function normalizeWebsite(raw) {
@@ -106,6 +197,16 @@ function normalizeWebsite(raw) {
   }
 }
 
+function isSkippedWebHost(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^www\./, '');
+  if (!host) return true;
+  if (SKIPPED_WEB_HOSTS.has(host)) return true;
+  for (const blocked of SKIPPED_WEB_HOSTS) {
+    if (host.endsWith(`.${blocked}`)) return true;
+  }
+  return false;
+}
+
 export function isValidBusinessEmail(raw) {
   if (!raw) return false;
   const email = String(raw)
@@ -119,16 +220,26 @@ export function isValidBusinessEmail(raw) {
 
   const [local, domain] = email.split('@');
   if (!local || !domain) return false;
-  if (/\.(png|jpg|jpeg|gif|svg|webp|ico|css|js|woff|woff2|pdf|zip|mp4|xml)$/i.test(email)) {
+  if (/\.(png|jpg|jpeg|gif|svg|webp|ico|css|js|woff|woff2|pdf|zip|mp4|xml|json|map)$/i.test(email)) {
     return false;
   }
-  if (/^[0-9a-f]{24,}$/.test(local)) return false; // Hex hash / Sentry ID
+  if (/^[0-9a-f]{24,}$/.test(local)) return false;
+  if (/^\d{6,}$/.test(local)) return false;
+  if (/^\d{2,}(info|contact|kontakt|sales|satis|iletisim|mail|office|hello|export|import|logistics|lojistik|operasyon|operations)/i.test(local)) {
+    return false;
+  }
+  if (local === 'hasebe' || local.endsWith('muhasebe')) return false;
   if (BLOCKED_EMAIL_DOMAINS.has(domain)) return false;
   for (const blocked of BLOCKED_EMAIL_DOMAINS) {
     if (domain.endsWith(`.${blocked}`)) return false;
   }
   for (const prefix of BLOCKED_EMAIL_PREFIXES) {
-    if (local === prefix || local.startsWith(`${prefix}.`) || local.startsWith(`${prefix}_`) || local.startsWith(`${prefix}-`)) {
+    if (
+      local === prefix ||
+      local.startsWith(`${prefix}.`) ||
+      local.startsWith(`${prefix}_`) ||
+      local.startsWith(`${prefix}-`)
+    ) {
       return false;
     }
   }
@@ -147,6 +258,7 @@ export async function verifyEmailMx(email) {
       new Promise((_, reject) => setTimeout(() => reject(new Error('MX timeout')), 3500)),
     ]);
     const ok = Array.isArray(records) && records.length > 0;
+    if (mxCache.size > 5000) mxCache.clear();
     mxCache.set(domain, ok);
     return ok;
   } catch {
@@ -167,15 +279,11 @@ export function computeLeadScore({ email, siteHostname = '', mxVerified = false,
     score += 25;
   }
 
-  if (
-    /^(info|iletisim|satis|sales|operasyon|operations|operation|teklif|lojistik|logistics|freight|shipping|dispatch|export|import|hello|contact|kontakt|vertrieb|spedizioni|commercial|business|office|ofis|kurumsal|rfq|quote|quotes|cargo|chartering|enquiry|inquiry|mail)$/i.test(
-      local
-    )
-  ) {
+  if (HIGH_VALUE_LOCAL_REGEX.test(local)) {
     score += 18;
   }
 
-  if (!/(gmail|hotmail|yahoo|outlook|yandex|icloud|gmx|web\.de|aol|live)\./i.test(domain)) {
+  if (!/(gmail|hotmail|yahoo|outlook|yandex|icloud|gmx|web\.de|aol|live|qq|163|mail\.ru)\./i.test(domain)) {
     score += 7;
   }
 
@@ -229,8 +337,10 @@ function extractContactsFromHtml(html) {
       }
     });
 
-    // 3. Visible text + common human obfuscations ("info [at] firma [dot] com")
+    // 3. Visible text + human obfuscations ("info [at] firma [dot] com")
+    // Insert spaces after common tags so adjacent phone numbers ("98") never glue onto emails ("98info@...")
     $('script, style, noscript').remove();
+    $('br, p, div, li, td, th, span, a, strong, b').after(' ');
     const text = $.root().text();
     const regex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,12}/g;
     let m;
@@ -238,7 +348,6 @@ function extractContactsFromHtml(html) {
       if (isValidBusinessEmail(m[0])) emails.add(m[0].toLowerCase());
     }
 
-    // De-obfuscate "name [at] domain [dot] tld"
     const obfRegex =
       /([a-zA-Z0-9._%+-]+)\s*(?:\[at\]|\(at\)|\sat\s)\s*([a-zA-Z0-9.-]+)\s*(?:\[dot\]|\(dot\)|\sdot\s|\.)\s*([a-zA-Z]{2,10})/gi;
     while ((m = obfRegex.exec(text)) !== null) {
@@ -259,15 +368,31 @@ function extractContactsFromHtml(html) {
   return { emails: Array.from(emails), phone };
 }
 
-async function fetchWithTimeout(url, timeoutMs = 6500, headers = {}) {
-  const safe = await isSafePublicUrl(url);
+const safeHostCache = new Map();
+
+async function isSafePublicUrlCached(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (safeHostCache.has(host)) return safeHostCache.get(host);
+    const ok = await isSafePublicUrl(url);
+    if (safeHostCache.size > 4000) safeHostCache.clear();
+    safeHostCache.set(host, ok);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+// Keeps AbortController active through BOTH headers AND full response body read (zero hung sockets!)
+async function fetchTextWithTimeout(url, timeoutMs = 5500, maxChars = 450_000, headers = {}) {
+  const safe = await isSafePublicUrlCached(url);
   if (!safe) {
     throw new Error('Engellenen özel/yerel ağ adresi (SSRF koruması).');
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, {
+    const res = await fetch(url, {
       signal: controller.signal,
       redirect: 'follow',
       headers: {
@@ -277,14 +402,42 @@ async function fetchWithTimeout(url, timeoutMs = 6500, headers = {}) {
         ...headers,
       },
     });
+    const contentType = res.headers.get('content-type') || '';
+    const text = res.ok ? (await res.text()).slice(0, maxChars) : '';
+    return { ok: res.ok, status: res.status, contentType, text };
   } finally {
     clearTimeout(timer);
   }
 }
 
-export async function extractContactFromWebsite(websiteUrl, lang = 'en') {
+async function fetchJsonWithTimeout(url, timeoutMs = 11000, headers = {}) {
+  const safe = await isSafePublicUrlCached(url);
+  if (!safe) {
+    throw new Error('Engellenen özel/yerel ağ adresi (SSRF koruması).');
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      redirect: 'follow',
+      headers: {
+        'User-Agent': USER_AGENT,
+        Accept: 'application/json',
+        ...headers,
+      },
+    });
+    if (!res.ok) return { ok: false, status: res.status, data: null };
+    const data = await res.json();
+    return { ok: true, status: res.status, data };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function extractContactFromWebsite(websiteUrl, lang = 'en', maxEmails = 3) {
   const normalized = normalizeWebsite(websiteUrl);
-  if (!normalized) return { email: null, phone: '' };
+  if (!normalized) return { email: null, emails: [], phone: '' };
 
   let origin;
   let hostname;
@@ -293,7 +446,7 @@ export async function extractContactFromWebsite(websiteUrl, lang = 'en') {
     origin = u.origin;
     hostname = u.hostname;
   } catch {
-    return { email: null, phone: '' };
+    return { email: null, emails: [], phone: '' };
   }
 
   const allEmails = new Set();
@@ -302,48 +455,51 @@ export async function extractContactFromWebsite(websiteUrl, lang = 'en') {
 
   // 1. Scan homepage
   try {
-    const res = await fetchWithTimeout(normalized, 6500);
-    if (res.ok) {
-      const ct = res.headers.get('content-type') || '';
-      if (ct.includes('text/html') || ct.includes('text/plain')) {
-        const html = (await res.text()).slice(0, 500_000);
-        const extracted = extractContactsFromHtml(html);
-        for (const e of extracted.emails) allEmails.add(e);
-        if (extracted.phone) foundPhone = extracted.phone;
+    const res = await fetchTextWithTimeout(normalized, 5500, 450_000);
+    if (res.ok && (res.contentType.includes('text/html') || res.contentType.includes('text/plain'))) {
+      const html = res.text;
+      const extracted = extractContactsFromHtml(html);
+      for (const e of extracted.emails) allEmails.add(e);
+      if (extracted.phone) foundPhone = extracted.phone;
 
-        if (allEmails.size === 0) {
-          try {
-            const $ = cheerio.load(html);
-            $('a[href]').each((_, el) => {
-              const href = $(el).attr('href') || '';
-              const label = $(el).text().toLowerCase();
-              if (
-                /iletisim|iletişim|contact|kontakt|impressum|contatti|contacto|contato|bize-ulasin|mentions-legales|aviso-legal|hakkimizda|about|over-ons|chi-siamo|o-nas|export|sales|logistics|kontakty/i.test(
-                  `${href} ${label}`
-                )
-              ) {
-                try {
-                  const resolved = new URL(href, origin);
-                  if (resolved.hostname === hostname && resolved.protocol.startsWith('http')) {
-                    contactLinks.add(resolved.href);
-                  }
-                } catch {
-                  // ignore
+      if (allEmails.size < maxEmails) {
+        try {
+          const $ = cheerio.load(html);
+          $('a[href]').each((_, el) => {
+            const href = $(el).attr('href') || '';
+            const label = $(el).text().toLowerCase();
+            if (
+              /iletisim|iletişim|contact|kontakt|impressum|contatti|contacto|contato|bize-ulasin|mentions-legales|aviso-legal|hakkimizda|about|over-ons|chi-siamo|o-nas|export|sales|logistics|kontakty|subeler|offices|locations|freight|quote|teklif/i.test(
+                `${href} ${label}`
+              )
+            ) {
+              try {
+                const resolved = new URL(href, origin);
+                if (
+                  resolved.hostname === hostname &&
+                  resolved.protocol.startsWith('http') &&
+                  resolved.href !== normalized &&
+                  !/\.(pdf|jpg|png|zip|doc|docx|xls|xlsx)$/i.test(resolved.pathname)
+                ) {
+                  contactLinks.add(resolved.href);
                 }
+              } catch {
+                // ignore
               }
-            });
-          } catch {
-            // ignore
-          }
+            }
+          });
+        } catch {
+          // ignore
         }
       }
     }
   } catch {
-    // site unreachable
+    // site unreachable or timed out
   }
 
-  // 2. Deep check up to 3 multilingual contact/imprint pages if homepage lacked an email
-  if (allEmails.size === 0) {
+  // 2. Deep check up to 3 multilingual contact/imprint/office pages
+  const targetDepth = allEmails.size === 0 ? 3 : maxEmails > 1 ? 1 : 0;
+  if (targetDepth > 0 && allEmails.size < maxEmails) {
     const langFallbacks = {
       tr: [`${origin}/iletisim`, `${origin}/tr/iletisim`, `${origin}/contact`],
       de: [`${origin}/impressum`, `${origin}/kontakt`, `${origin}/contact`],
@@ -354,6 +510,10 @@ export async function extractContactFromWebsite(websiteUrl, lang = 'en') {
       nl: [`${origin}/contact`, `${origin}/over-ons`],
       pl: [`${origin}/kontakt`, `${origin}/contact`],
       ru: [`${origin}/contacts`, `${origin}/kontakty`, `${origin}/contact`],
+      ar: [`${origin}/contact`, `${origin}/contact-us`, `${origin}/en/contact`],
+      ja: [`${origin}/contact`, `${origin}/en/contact`, `${origin}/company`],
+      ko: [`${origin}/contact`, `${origin}/en/contact`, `${origin}/company`],
+      zh: [`${origin}/contact`, `${origin}/en/contact`, `${origin}/about`],
       en: [`${origin}/contact`, `${origin}/contact-us`, `${origin}/about`],
     };
 
@@ -361,20 +521,16 @@ export async function extractContactFromWebsite(websiteUrl, lang = 'en') {
       ...Array.from(contactLinks).slice(0, 2),
       ...(langFallbacks[lang] || langFallbacks.en),
     ];
-    const uniquePaths = Array.from(new Set(prioritized)).slice(0, 3);
+    const uniquePaths = Array.from(new Set(prioritized)).slice(0, targetDepth);
 
     for (const contactUrl of uniquePaths) {
-      if (allEmails.size > 0) break;
+      if (allEmails.size >= maxEmails) break;
       try {
-        const res = await fetchWithTimeout(contactUrl, 5500);
-        if (res.ok) {
-          const ct = res.headers.get('content-type') || '';
-          if (ct.includes('text/html') || ct.includes('text/plain')) {
-            const html = (await res.text()).slice(0, 350_000);
-            const extracted = extractContactsFromHtml(html);
-            for (const e of extracted.emails) allEmails.add(e);
-            if (!foundPhone && extracted.phone) foundPhone = extracted.phone;
-          }
+        const res = await fetchTextWithTimeout(contactUrl, 4500, 320_000);
+        if (res.ok && (res.contentType.includes('text/html') || res.contentType.includes('text/plain'))) {
+          const extracted = extractContactsFromHtml(res.text);
+          for (const e of extracted.emails) allEmails.add(e);
+          if (!foundPhone && extracted.phone) foundPhone = extracted.phone;
         }
       } catch {
         // skip
@@ -382,46 +538,178 @@ export async function extractContactFromWebsite(websiteUrl, lang = 'en') {
     }
   }
 
-  if (allEmails.size === 0) return { email: null, phone: foundPhone };
+  if (allEmails.size === 0) return { email: null, emails: [], phone: foundPhone };
 
+  const cleanHost = hostname.replace(/^www\./i, '').toLowerCase();
   const sorted = Array.from(allEmails).sort(
     (a, b) =>
       computeLeadScore({ email: b, siteHostname: hostname }) -
       computeLeadScore({ email: a, siteHostname: hostname })
   );
-  return { email: sorted[0], phone: foundPhone };
-}
 
-// --- ENGINE 1: OpenStreetMap Overpass (Hub-aware + Country-wide) ---
-async function postOverpass(query) {
-  const endpoints = [
-    'https://overpass-api.de/api/interpreter',
-    'https://overpass.kumi.systems/api/interpreter',
-  ];
-
-  for (const endpoint of endpoints) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 24000);
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          'User-Agent': USER_AGENT,
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Accept: 'application/json',
-        },
-        body: `data=${encodeURIComponent(query)}`,
-      });
-      clearTimeout(timer);
-      if (!res.ok) continue;
-      const data = await res.json();
-      return Array.isArray(data?.elements) ? data.elements : [];
-    } catch {
-      clearTimeout(timer);
+  // When keeping multiple emails from one company, prioritize matching-domain or high-value departmental addresses
+  const selected = [];
+  for (const addr of sorted) {
+    if (selected.length >= maxEmails) break;
+    if (selected.length === 0) {
+      selected.push(addr);
+      continue;
+    }
+    const [local = '', domain = ''] = addr.split('@');
+    const sameDomain =
+      cleanHost &&
+      (domain === cleanHost || cleanHost.endsWith(`.${domain}`) || domain.endsWith(`.${cleanHost}`));
+    if (sameDomain || HIGH_VALUE_LOCAL_REGEX.test(local)) {
+      selected.push(addr);
     }
   }
-  return [];
+
+  return { email: selected[0] || null, emails: selected, phone: foundPhone };
+}
+
+// --- ENGINE 1: Wikidata Global Corporate Registry (Dual Fast Indexed SPARQL Queries — <1.5s/country!) ---
+async function executeWikidataSparql(sparql, countryCode, lang) {
+  const url = `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`;
+  try {
+    const res = await fetchJsonWithTimeout(url, 10000, {
+      Accept: 'application/sparql-results+json',
+    });
+    if (!res.ok || !res.data) return [];
+    const bindings = res.data?.results?.bindings || [];
+
+    return bindings
+      .map((b) => {
+        const name = b.itemLabel?.value || '';
+        const website = normalizeWebsite(b.website?.value || '');
+        const city = b.hqLabel?.value || '';
+        if (!name || !website || /^Q\d+$/.test(name)) {
+          return null;
+        }
+        return {
+          company_name: name.trim(),
+          website,
+          directEmail: '',
+          phone: '',
+          city: /^Q\d+$/.test(city) ? '' : city.trim(),
+          country: countryCode,
+          lang,
+          source: 'wikidata',
+        };
+      })
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+async function queryWikidataCompanies({ countryCode, matchedProfiles, keywordsList, offset = 0 }) {
+  const countryMeta = COUNTRY_BY_CODE.get(countryCode);
+  if (!countryMeta?.wikidataQid) return [];
+
+  const industryQids = Array.from(
+    new Set(matchedProfiles.flatMap((p) => p.wikidataIndustries || []))
+  ).slice(0, 10);
+  const classQids = Array.from(
+    new Set(matchedProfiles.flatMap((p) => p.wikidataClasses || []))
+  ).slice(0, 6);
+
+  const queries = [];
+
+  if (industryQids.length > 0) {
+    const indValues = industryQids.map((q) => `wd:${q}`).join(' ');
+    queries.push(`
+SELECT DISTINCT ?itemLabel ?website ?hqLabel WHERE {
+  VALUES ?ind { ${indValues} }
+  ?item wdt:P17 wd:${countryMeta.wikidataQid} ;
+        wdt:P452 ?ind ;
+        wdt:P856 ?website .
+  OPTIONAL { ?item wdt:P159 ?hq . }
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "en,tr,de,fr,es,it,nl,pl,pt,ru". }
+} LIMIT 90 OFFSET ${offset}`);
+  }
+
+  if (classQids.length > 0) {
+    const clsValues = classQids.map((q) => `wd:${q}`).join(' ');
+    queries.push(`
+SELECT DISTINCT ?itemLabel ?website ?hqLabel WHERE {
+  VALUES ?cls { ${clsValues} }
+  ?item wdt:P17 wd:${countryMeta.wikidataQid} ;
+        wdt:P31 ?cls ;
+        wdt:P856 ?website .
+  OPTIONAL { ?item wdt:P159 ?hq . }
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "en,tr,de,fr,es,it,nl,pl,pt,ru". }
+} LIMIT 90 OFFSET ${offset}`);
+  }
+
+  if (queries.length === 0) {
+    const kw = escapeOverpassRegex(keywordsList[0] || '').replace(/"/g, '');
+    if (!kw || kw.length < 3) return [];
+    queries.push(`
+SELECT DISTINCT ?itemLabel ?website ?hqLabel WHERE {
+  ?item wdt:P17 wd:${countryMeta.wikidataQid} ;
+        wdt:P31/wdt:P279* wd:Q4830453 ;
+        wdt:P856 ?website ;
+        rdfs:label ?lbl .
+  FILTER(REGEX(?lbl, "${kw}", "i"))
+  OPTIONAL { ?item wdt:P159 ?hq . }
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "en,tr,de,fr,es". }
+} LIMIT 50 OFFSET ${offset}`);
+  }
+
+  const results = await Promise.all(
+    queries.map((q) => executeWikidataSparql(q, countryCode, countryMeta.lang))
+  );
+  return results.flat();
+}
+
+// --- ENGINE 2: OpenStreetMap Overpass (BBOX Tag-Indexed Queries — Never stalls on nested areas!) ---
+const cityBboxCache = new Map();
+
+async function getCityBbox(city, countryCode) {
+  const key = `${countryCode}:${city}`.toLowerCase();
+  if (cityBboxCache.has(key)) return cityBboxCache.get(key);
+  try {
+    const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
+      city
+    )}&countrycodes=${encodeURIComponent(countryCode.toLowerCase())}&format=jsonv2&limit=1`;
+    const res = await fetchJsonWithTimeout(url, 6000);
+    const bb = res.ok && Array.isArray(res.data) ? res.data[0]?.boundingbox : null;
+    if (Array.isArray(bb) && bb.length === 4) {
+      // Nominatim returns [south, north, west, east]; Overpass expects (south,west,north,east)
+      const bbox = `${bb[0]},${bb[2]},${bb[1]},${bb[3]}`;
+      if (cityBboxCache.size > 500) cityBboxCache.clear();
+      cityBboxCache.set(key, bbox);
+      return bbox;
+    }
+  } catch {
+    // ignore
+  }
+  cityBboxCache.set(key, null);
+  return null;
+}
+
+async function postOverpass(query) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 18000);
+  try {
+    const res = await fetch('https://overpass-api.de/api/interpreter', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'User-Agent': USER_AGENT,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      },
+      body: `data=${encodeURIComponent(query)}`,
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data?.elements) ? data.elements : [];
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function mapOverpassElements(elements, fallbackCity, countryCode, lang) {
@@ -447,139 +735,30 @@ function mapOverpassElements(elements, fallbackCity, countryCode, lang) {
     .filter(Boolean);
 }
 
-async function queryOverpass({ countryCode, city, keywordsList, matchedProfiles }) {
+async function queryOverpass({ countryCode, city, matchedProfiles }) {
   const countryMeta = COUNTRY_BY_CODE.get(countryCode) || {
     code: countryCode,
     name: countryCode,
     lang: 'en',
   };
-
-  const escapedKeywords = keywordsList
-    .map((k) => k.trim())
-    .filter((k) => k.length >= 2)
-    .map(escapeOverpassRegex);
-
-  const presetRegexParts = matchedProfiles.map((p) => p.multilingualRegex);
-  const nameRegex = [...new Set([...escapedKeywords, ...presetRegexParts])].join('|');
-  const tagFilters = matchedProfiles.flatMap((p) => p.osmFilters);
+  const tagFilters = Array.from(new Set(matchedProfiles.flatMap((p) => p.osmFilters || [])));
+  if (tagFilters.length === 0) return [];
 
   const safeCity = String(city || '').trim().replace(/"/g, '');
-  const areaDecl = safeCity
-    ? `area["ISO3166-1"="${countryCode}"][admin_level=2]->.countryArea;\narea["name"~"^${escapeOverpassRegex(
-        safeCity
-      )}$",i]["boundary"="administrative"](area.countryArea)->.searchArea;`
-    : `area["ISO3166-1"="${countryCode}"][admin_level=2]->.searchArea;`;
+  let query = '';
 
-  const queryClauses = [];
-  for (const tf of tagFilters.slice(0, 6)) {
-    queryClauses.push(
-      `nwr${tf}["email"](area.searchArea);`,
-      `nwr${tf}["contact:email"](area.searchArea);`,
-      `nwr${tf}["website"](area.searchArea);`,
-      `nwr${tf}["contact:website"](area.searchArea);`
-    );
-  }
-  if (nameRegex) {
-    queryClauses.push(
-      `nwr["name"~"${nameRegex}",i]["email"](area.searchArea);`,
-      `nwr["name"~"${nameRegex}",i]["contact:email"](area.searchArea);`,
-      `nwr["name"~"${nameRegex}",i]["website"](area.searchArea);`,
-      `nwr["name"~"${nameRegex}",i]["contact:website"](area.searchArea);`
-    );
-  }
-
-  const limit = safeCity ? 100 : 140;
-  const query = `
-[out:json][timeout:22];
-${areaDecl}
-(
-  ${queryClauses.join('\n  ')}
-);
-out tags center ${limit};
-`;
-
-  let elements = await postOverpass(query);
-  if (elements.length === 0 && safeCity) {
-    const fallbackQuery = `
-[out:json][timeout:20];
-area["name"~"^${escapeOverpassRegex(safeCity)}$",i]["boundary"="administrative"]->.searchArea;
-(
-  ${queryClauses.join('\n  ')}
-);
-out tags center 90;
-`;
-    elements = await postOverpass(fallbackQuery);
-  }
-
-  return mapOverpassElements(elements, safeCity, countryCode, countryMeta.lang);
-}
-
-// --- ENGINE 2: Wikidata Global Corporate Registry (SPARQL — 100% Free, Worldwide!) ---
-async function queryWikidataCompanies({ countryCode, matchedProfiles, keywordsList }) {
-  const countryMeta = COUNTRY_BY_CODE.get(countryCode);
-  if (!countryMeta?.wikidataQid) return [];
-
-  const industryQids = Array.from(
-    new Set(matchedProfiles.flatMap((p) => p.wikidataIndustries || []))
-  ).slice(0, 8);
-
-  let sparql = '';
-  if (industryQids.length > 0) {
-    const values = industryQids.map((q) => `wd:${q}`).join(' ');
-    sparql = `
-SELECT DISTINCT ?itemLabel ?website ?hqLabel WHERE {
-  VALUES ?ind { ${values} }
-  ?item wdt:P17 wd:${countryMeta.wikidataQid} ;
-        wdt:P452 ?ind ;
-        wdt:P856 ?website .
-  OPTIONAL { ?item wdt:P159 ?hq . }
-  SERVICE wikibase:label { bd:serviceParam wikibase:language "en,tr,de,fr,es,it,nl,pl,pt". }
-} LIMIT 55`;
+  if (safeCity) {
+    const bbox = await getCityBbox(safeCity, countryCode);
+    if (!bbox) return [];
+    const clauses = tagFilters.slice(0, 5).map((tf) => `nwr${tf}(${bbox});`);
+    query = `[out:json][timeout:14];(\n  ${clauses.join('\n  ')}\n);\nout tags 120;`;
   } else {
-    const kw = escapeOverpassRegex(keywordsList[0] || '').replace(/"/g, '');
-    if (!kw || kw.length < 3) return [];
-    sparql = `
-SELECT DISTINCT ?itemLabel ?website ?hqLabel WHERE {
-  ?item wdt:P17 wd:${countryMeta.wikidataQid} ;
-        wdt:P31/wdt:P279* wd:Q4830453 ;
-        wdt:P856 ?website ;
-        rdfs:label ?lbl .
-  FILTER(REGEX(?lbl, "${kw}", "i"))
-  OPTIONAL { ?item wdt:P159 ?hq . }
-  SERVICE wikibase:label { bd:serviceParam wikibase:language "en,tr,de,fr,es". }
-} LIMIT 40`;
+    const clauses = tagFilters.slice(0, 4).map((tf) => `nwr${tf}(area.searchArea);`);
+    query = `[out:json][timeout:14];\narea["ISO3166-1"="${countryCode}"][admin_level=2]->.searchArea;\n(\n  ${clauses.join('\n  ')}\n);\nout tags 120;`;
   }
 
-  const url = `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`;
-  try {
-    const res = await fetchWithTimeout(url, 14000, {
-      Accept: 'application/sparql-results+json',
-    });
-    if (!res.ok) return [];
-    const data = await res.json();
-    const bindings = data?.results?.bindings || [];
-
-    return bindings
-      .map((b) => {
-        const name = b.itemLabel?.value || '';
-        const website = normalizeWebsite(b.website?.value || '');
-        const city = b.hqLabel?.value || '';
-        if (!name || !website || /^Q\d+$/.test(name)) return null;
-        return {
-          company_name: name.trim(),
-          website,
-          directEmail: '',
-          phone: '',
-          city: /^Q\d+$/.test(city) ? '' : city.trim(),
-          country: countryCode,
-          lang: countryMeta.lang,
-          source: 'wikidata',
-        };
-      })
-      .filter(Boolean);
-  } catch {
-    return [];
-  }
+  const elements = await postOverpass(query);
+  return mapOverpassElements(elements, safeCity, countryCode, countryMeta.lang);
 }
 
 // --- ENGINE 3: OpenStreetMap Nominatim Global Country-Filtered Search ---
@@ -592,13 +771,12 @@ async function queryNominatimGlobal({ keyword, city, countryCode }) {
   const q = [keyword, city].filter(Boolean).join(' ').trim();
   const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
     q
-  )}&countrycodes=${encodeURIComponent(countryCode.toLowerCase())}&format=jsonv2&extratags=1&addressdetails=1&limit=35`;
+  )}&countrycodes=${encodeURIComponent(countryCode.toLowerCase())}&format=jsonv2&extratags=1&addressdetails=1&limit=40`;
 
   try {
-    const res = await fetchWithTimeout(url, 12000, { Accept: 'application/json' });
-    if (!res.ok) return [];
-    const rows = await res.json();
-    if (!Array.isArray(rows)) return [];
+    const res = await fetchJsonWithTimeout(url, 10000, { Accept: 'application/json' });
+    if (!res.ok || !Array.isArray(res.data)) return [];
+    const rows = res.data;
 
     return rows
       .map((item) => {
@@ -632,6 +810,72 @@ async function queryNominatimGlobal({ keyword, city, countryCode }) {
   }
 }
 
+// --- ENGINE 4: Public Open-Web B2B Search (DuckDuckGo HTML — strictly polite, zero challenge bypass) ---
+async function queryPublicWebSearch({ keyword, locationHint, countryCode, lang }) {
+  const query = `${keyword} ${locationHint} contact email`.trim();
+  const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+
+  try {
+    const res = await fetchTextWithTimeout(url, 8000, 350_000, {
+      Accept: 'text/html',
+    });
+    // Strictly respect rate limits or non-200 responses — never bypass challenges
+    if (res.status !== 200 || !res.ok) {
+      return { items: [], blocked: true };
+    }
+    const html = res.text;
+    if (/anomaly\.js|captcha|verify you are human|bot check|challenge-form/i.test(html)) {
+      return { items: [], blocked: true };
+    }
+
+    const $ = cheerio.load(html);
+    const items = [];
+    const seenOrigins = new Set();
+
+    $('a.result__a').each((_, el) => {
+      if (items.length >= 18) return;
+      const rawHref = $(el).attr('href') || '';
+      const title = $(el).text().trim();
+      let targetUrl = rawHref;
+      try {
+        if (rawHref.includes('uddg=')) {
+          const u = new URL(rawHref, 'https://html.duckduckgo.com');
+          const decoded = u.searchParams.get('uddg');
+          if (decoded) targetUrl = decoded;
+        }
+        const parsed = new URL(targetUrl);
+        if (!parsed.protocol.startsWith('http')) return;
+        if (isSkippedWebHost(parsed.hostname)) return;
+        if (seenOrigins.has(parsed.origin)) return;
+        seenOrigins.add(parsed.origin);
+
+        const companyName =
+          title
+            .split(/\s[-|–—·:]\s/)[0]
+            ?.trim()
+            .slice(0, 80) || parsed.hostname.replace(/^www\./, '');
+
+        items.push({
+          company_name: companyName,
+          website: parsed.origin,
+          directEmail: '',
+          phone: '',
+          city: locationHint || '',
+          country: countryCode,
+          lang: lang || 'en',
+          source: 'open_web',
+        });
+      } catch {
+        // ignore malformed href
+      }
+    });
+
+    return { items, blocked: false };
+  } catch {
+    return { items: [], blocked: false };
+  }
+}
+
 export function normalizeCountryCodes(input) {
   const rawList = Array.isArray(input)
     ? input
@@ -646,7 +890,7 @@ export function normalizeCountryCodes(input) {
   return Array.from(new Set(valid.length > 0 ? valid : ['TR']));
 }
 
-// Round-robin interleave candidates across countries so multi-country scans stay evenly balanced
+// Round-robin interleave candidates across countries & prioritize direct emails + varied sources
 function balanceCandidatesByCountry(candidates) {
   const buckets = new Map();
   for (const item of candidates) {
@@ -673,19 +917,53 @@ function balanceCandidatesByCountry(candidates) {
   return result;
 }
 
-export async function runLeadDiscovery({
-  campaignId,
+function rotateArray(arr, offset) {
+  if (!arr.length) return [];
+  const shift = ((offset % arr.length) + arr.length) % arr.length;
+  return [...arr.slice(shift), ...arr.slice(0, shift)];
+}
+
+export function createInitialDiscoveryState({ campaignId, countryCodes, stage }) {
+  const now = new Date().toISOString();
+  const codes = Array.isArray(countryCodes) && countryCodes.length > 0 ? countryCodes : ['TR'];
+  return {
+    runId: 0,
+    campaignId: Number(campaignId),
+    status: 'running',
+    stage: stage || `${codes.length} ülke için 4 motorlu küresel tarama başlatılıyor...`,
+    candidatesFound: 0,
+    sitesScanned: 0,
+    leadsAdded: 0,
+    duplicatesSkipped: 0,
+    invalidSkipped: 0,
+    countriesTotal: codes.length,
+    countriesScanned: 0,
+    sources: { wikidata: 0, overpass: 0, nominatim: 0, web: 0 },
+    recentLogs: [
+      {
+        time: new Date().toLocaleTimeString('tr-TR'),
+        message: `${codes.length} ülke için küresel keşif kuyruğa alındı...`,
+      },
+    ],
+    startedAt: now,
+    finishedAt: null,
+  };
+}
+
+/**
+ * Synchronously registers a complete DiscoveryProgress object in activeDiscoveryState
+ * BEFORE any async database/network call begins, eliminating race conditions on Turso + Render.
+ */
+export function startLeadDiscoveryJob({
+  campaign,
   keywords,
   cities,
   countries,
-  maxLeads = 40,
+  maxLeads = 60,
+  multiEmailPerCompany = true,
 }) {
-  const campaign = await dbGet('SELECT * FROM campaigns WHERE id = ?', campaignId);
-  if (!campaign) {
-    throw new Error('Kampanya bulunamadı.');
-  }
-
-  const keywordList = String(keywords || campaign.keywords || '')
+  const cid = Number(campaign.id);
+  const keywordList = String(keywords !== undefined ? keywords : campaign.keywords || '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
@@ -694,57 +972,97 @@ export async function runLeadDiscovery({
     .map((s) => s.trim())
     .filter(Boolean);
   const countryCodes = normalizeCountryCodes(countries || campaign.countries || 'TR');
-
-  if (keywordList.length === 0) {
-    throw new Error('En az bir sektör veya anahtar kelime girin.');
-  }
-
-  const ctrl = { cancelled: false };
-  cancelTokens.set(campaignId, ctrl);
+  const clampedMax = Math.min(500, Math.max(5, Number(maxLeads) || 60));
 
   const countryLabels =
     countryCodes.length <= 5
       ? countryCodes.map((c) => COUNTRY_BY_CODE.get(c)?.name || c).join(', ')
-      : `${countryCodes.slice(0, 4).map((c) => COUNTRY_BY_CODE.get(c)?.name || c).join(', ')} +${countryCodes.length - 4} ülke`;
+      : `${countryCodes
+          .slice(0, 4)
+          .map((c) => COUNTRY_BY_CODE.get(c)?.name || c)
+          .join(', ')} +${countryCodes.length - 4} ülke`;
 
-  const startedAt = new Date().toISOString();
-  const runInsert = await dbRun(
-    `INSERT INTO discovery_runs (campaign_id, keywords, cities, countries, status, started_at, log_summary)
-     VALUES (?, ?, ?, ?, 'running', ?, ?)`,
-    campaignId,
-    keywordList.join(', '),
-    cityList.join(', ') || 'Tüm Ülke',
-    countryCodes.join(','),
-    startedAt,
-    `3 motorlu küresel tarama başlatıldı (${countryLabels})...`
-  );
-  const runId = Number(runInsert.lastInsertRowid);
+  const progress = createInitialDiscoveryState({
+    campaignId: cid,
+    countryCodes,
+    stage: `${countryLabels} için 4 motorlu küresel keşif başlatıldı...`,
+  });
 
-  const progress = {
-    runId,
-    campaignId,
-    status: 'running',
-    stage: `${countryLabels} için çok kaynaklı küresel keşif başlatıldı...`,
-    candidatesFound: 0,
-    sitesScanned: 0,
-    leadsAdded: 0,
-    duplicatesSkipped: 0,
-    invalidSkipped: 0,
-    sources: { wikidata: 0, overpass: 0, nominatim: 0 },
-    recentLogs: [],
-    startedAt,
-    finishedAt: null,
-  };
-  activeDiscoveryState.set(campaignId, progress);
+  // Register synchronously!
+  activeDiscoveryState.set(cid, progress);
+  const ctrl = { cancelled: false };
+  cancelTokens.set(cid, ctrl);
+
+  const promise = executeDiscovery({
+    campaign,
+    keywordList,
+    cityList,
+    countryCodes,
+    countryLabels,
+    maxLeads: clampedMax,
+    multiEmailPerCompany: multiEmailPerCompany !== false,
+    progress,
+    ctrl,
+  });
+
+  return { progress, promise };
+}
+
+async function executeDiscovery({
+  campaign,
+  keywordList,
+  cityList,
+  countryCodes,
+  countryLabels,
+  maxLeads,
+  multiEmailPerCompany,
+  progress,
+  ctrl,
+}) {
+  const campaignId = Number(campaign.id);
+  const startedAt = progress.startedAt;
+  const maxDurationMs = 7 * 60 * 1000; // 7-minute watchdog
+  const deadline = Date.now() + maxDurationMs;
+
+  const isStopped = () => ctrl.cancelled || Date.now() > deadline;
 
   const pushLog = (msg) => {
     progress.recentLogs = [
       { time: new Date().toLocaleTimeString('tr-TR'), message: msg },
-      ...progress.recentLogs,
-    ].slice(0, 60);
+      ...(Array.isArray(progress.recentLogs) ? progress.recentLogs : []),
+    ].slice(0, 80);
   };
 
+  let runId = 0;
+
   try {
+    const runInsert = await dbRun(
+      `INSERT INTO discovery_runs (campaign_id, keywords, cities, countries, status, started_at, log_summary)
+       VALUES (?, ?, ?, ?, 'running', ?, ?)`,
+      campaignId,
+      keywordList.join(', '),
+      cityList.join(', ') || 'Tüm Ülke',
+      countryCodes.join(','),
+      startedAt,
+      `4 motorlu küresel tarama başlatıldı (${countryLabels})...`
+    );
+    runId = Number(runInsert.lastInsertRowid) || 0;
+    progress.runId = runId;
+
+    // Pre-load known emails & suppression list in 2 fast queries so duplicates are skipped without extra Turso round-trips
+    const [existingLeadRows, suppressedRows] = await Promise.all([
+      dbAll('SELECT LOWER(email) AS email FROM leads WHERE campaign_id = ?', campaignId),
+      dbAll('SELECT LOWER(email) AS email FROM suppression_list'),
+    ]);
+    const knownEmails = new Set([
+      ...existingLeadRows.map((r) => String(r.email || '').toLowerCase()),
+      ...suppressedRows.map((r) => String(r.email || '').toLowerCase()),
+    ]);
+
+    // Wave rotation so repeated scans across many countries discover fresh hubs & countries
+    const wave = discoveryWaveCounter.get(campaignId) || 0;
+    discoveryWaveCounter.set(campaignId, wave + 1);
+
     const candidateMap = new Map();
     const matchedProfiles = INDUSTRY_PROFILES.filter((p) =>
       p.match.test(`${keywordList.join(' ')} ${campaign.sector || ''}`)
@@ -754,7 +1072,7 @@ export async function runLeadDiscovery({
       const key = (item.website || item.directEmail || `${item.country}:${item.company_name}`).toLowerCase();
       if (!candidateMap.has(key)) {
         candidateMap.set(key, item);
-        if (sourceBucket && sourceBucket in progress.sources) {
+        if (sourceBucket && progress.sources && sourceBucket in progress.sources) {
           progress.sources[sourceBucket] += 1;
         }
         return true;
@@ -762,188 +1080,334 @@ export async function runLeadDiscovery({
       return false;
     };
 
-    const maxCountriesToQuery = Math.min(countryCodes.length, 15);
-    const activeCountries = countryCodes.slice(0, maxCountriesToQuery);
+    // Prioritize rotated slice up to 35 countries per wave so even "All ~200 Countries" works smoothly & fast
+    const maxCountriesPerWave = Math.min(countryCodes.length, 35);
+    const rotatedCountries =
+      countryCodes.length > maxCountriesPerWave
+        ? rotateArray(countryCodes, wave * 15).slice(0, maxCountriesPerWave)
+        : rotateArray(countryCodes, wave > 0 ? wave : 0);
 
-    // STAGE 1: Wikidata Global Company Registry (fast, structured worldwide corporations + websites)
-    for (const code of activeCountries) {
-      if (ctrl.cancelled || candidateMap.size >= maxLeads * 5) break;
-      const cName = COUNTRY_BY_CODE.get(code)?.name || code;
-      progress.stage = `[Wikidata] ${cName} şirket kayıtları taranıyor...`;
-      const wdItems = await queryWikidataCompanies({
-        countryCode: code,
-        matchedProfiles,
-        keywordsList: keywordList,
-      });
-      let added = 0;
-      for (const item of wdItems) {
-        if (addCandidate(item, 'wikidata')) added++;
-      }
-      progress.candidatesFound = candidateMap.size;
-      if (added > 0) {
-        pushLog(`[Wikidata] ${cName}: +${added} kurumsal şirket ve web sitesi bulundu.`);
-      }
-      await sleep(250);
-    }
+    const touchedCountries = new Set();
+    const markCountryTouched = (code) => {
+      touchedCountries.add(code);
+      progress.countriesScanned = touchedCountries.size;
+    };
 
-    // STAGE 2: OpenStreetMap Overpass Smart Hub + Country Queries
-    const overpassTargets = [];
-    if (activeCountries.length === 1 && cityList.length > 0) {
-      for (const city of cityList.slice(0, 6)) {
-        overpassTargets.push({ countryCode: activeCountries[0], city });
-      }
-    } else {
-      for (const code of activeCountries) {
-        const meta = COUNTRY_BY_CODE.get(code);
-        const hubs = meta?.hubs || [];
-        if (hubs.length > 0) {
-          // Pick 2 top trade/port hubs per large country so Overpass responds fast without timeouts
-          const hubLimit = activeCountries.length === 1 ? 4 : activeCountries.length <= 3 ? 2 : 1;
-          for (const hub of hubs.slice(0, hubLimit)) {
-            overpassTargets.push({ countryCode: code, city: hub });
-          }
-        } else {
-          overpassTargets.push({ countryCode: code, city: '' });
-        }
-      }
-    }
+    // Per-engine candidate budgets so ALL 4 engines always contribute (no Wikidata monopoly!)
+    const targetCandidatePool = Math.max(120, maxLeads * 4);
+    const wikidataBudget = Math.max(50, Math.round(targetCandidatePool * 0.4));
+    const overpassBudget = Math.max(60, Math.round(targetCandidatePool * 0.4));
+    const nominatimBudget = Math.max(30, Math.round(targetCandidatePool * 0.25));
+    const webBudget = Math.max(35, Math.round(targetCandidatePool * 0.25));
 
-    for (const target of overpassTargets.slice(0, 14)) {
-      if (ctrl.cancelled || candidateMap.size >= maxLeads * 5) break;
-      const cName = COUNTRY_BY_CODE.get(target.countryCode)?.name || target.countryCode;
-      const scope = target.city ? `${target.city} (${cName})` : `${cName} geneli`;
-      progress.stage = `[OpenStreetMap] ${scope} taranıyor...`;
-      const items = await queryOverpass({
-        countryCode: target.countryCode,
-        city: target.city,
-        keywordsList: keywordList,
-        matchedProfiles,
-      });
-      let added = 0;
-      for (const item of items) {
-        if (addCandidate(item, 'overpass')) added++;
-      }
-      progress.candidatesFound = candidateMap.size;
-      pushLog(`[OpenStreetMap] ${scope}: +${added} işletme bulundu (Toplam aday: ${candidateMap.size}).`);
-      await sleep(400);
-    }
-
-    // STAGE 3: Multilingual Nominatim Country-Filtered Supplement
+    // =========================================================================
+    // RUN ALL 4 ENGINES IN PARALLEL (Wikidata + Overpass + Nominatim + Open Web)
+    // =========================================================================
+    progress.stage = `4 motor aynı anda çalışıyor: ${countryLabels} taranıyor...`;
     const primaryProfile = matchedProfiles[0];
-    for (const code of activeCountries.slice(0, 8)) {
-      if (ctrl.cancelled || candidateMap.size >= maxLeads * 5) break;
-      const cMeta = COUNTRY_BY_CODE.get(code) || { name: code, lang: 'en' };
-      const localizedTerms =
-        primaryProfile?.nominatimByLang?.[cMeta.lang] ||
-        primaryProfile?.nominatimByLang?.en ||
-        keywordList.slice(0, 1);
 
-      const cityHint = activeCountries.length === 1 && cityList.length > 0 ? cityList[0] : '';
-      for (const term of localizedTerms.slice(0, 1)) {
-        if (ctrl.cancelled) break;
-        progress.stage = `[Nominatim] ${cMeta.name} — "${term}" araması...`;
-        const nomItems = await queryNominatimGlobal({
-          keyword: term,
-          city: cityHint,
+    const runWikidataStage = async () => {
+      let wdCollected = 0;
+      const wdOffset = (wave % 3) * 50;
+      for (const code of rotatedCountries.slice(0, 18)) {
+        if (isStopped() || wdCollected >= wikidataBudget) break;
+        const cName = COUNTRY_BY_CODE.get(code)?.name || code;
+        markCountryTouched(code);
+        const wdItems = await queryWikidataCompanies({
           countryCode: code,
+          matchedProfiles,
+          keywordsList: keywordList,
+          offset: wdOffset,
         });
         let added = 0;
-        for (const item of nomItems) {
-          if (addCandidate(item, 'nominatim')) added++;
+        for (const item of wdItems) {
+          if (addCandidate(item, 'wikidata')) {
+            added++;
+            wdCollected++;
+          }
         }
         progress.candidatesFound = candidateMap.size;
         if (added > 0) {
-          pushLog(`[Nominatim] ${cMeta.name} ("${term}"): +${added} ek işletme bulundu.`);
+          pushLog(`[Wikidata] ${cName}: +${added} kurumsal firma ve web sitesi bulundu.`);
         }
-        await sleep(1050);
+        await sleep(200);
       }
-    }
+    };
 
-    // STAGE 4: Balanced Multi-Country Website Contact Crawling + MX Verification + Scoring
+    const runOverpassStage = async () => {
+      const overpassTargets = [];
+      if (rotatedCountries.length === 1 && cityList.length > 0) {
+        for (const city of cityList.slice(0, 8)) {
+          overpassTargets.push({ countryCode: rotatedCountries[0], city });
+        }
+      } else {
+        for (const code of rotatedCountries) {
+          const meta = COUNTRY_BY_CODE.get(code);
+          const hubs = meta?.hubs || [];
+          if (hubs.length > 0) {
+            const rotatedHubs = rotateArray(hubs, wave);
+            const hubLimit =
+              rotatedCountries.length === 1 ? 4 : rotatedCountries.length <= 4 ? 2 : 1;
+            for (const hub of rotatedHubs.slice(0, hubLimit)) {
+              overpassTargets.push({ countryCode: code, city: hub });
+            }
+          } else {
+            overpassTargets.push({ countryCode: code, city: '' });
+          }
+        }
+      }
+
+      let osmCollected = 0;
+      for (const target of overpassTargets.slice(0, 4)) {
+        if (isStopped() || osmCollected >= overpassBudget) break;
+        const cName = COUNTRY_BY_CODE.get(target.countryCode)?.name || target.countryCode;
+        const scope = target.city ? `${target.city} (${cName})` : `${cName} geneli`;
+        markCountryTouched(target.countryCode);
+
+        const items = await queryOverpass({
+          countryCode: target.countryCode,
+          city: target.city,
+          matchedProfiles,
+        });
+        let added = 0;
+        for (const item of items) {
+          if (addCandidate(item, 'overpass')) {
+            added++;
+            osmCollected++;
+          }
+        }
+        progress.candidatesFound = candidateMap.size;
+        if (added > 0) {
+          pushLog(`[OpenStreetMap] ${scope}: +${added} işletme bulundu.`);
+        }
+        await sleep(300);
+      }
+    };
+
+    const runNominatimStage = async () => {
+      let nomCollected = 0;
+      const nomCountryLimit = Math.min(rotatedCountries.length, 10);
+      for (const code of rotatedCountries.slice(0, nomCountryLimit)) {
+        if (isStopped() || nomCollected >= nominatimBudget) break;
+        const cMeta = COUNTRY_BY_CODE.get(code) || { name: code, lang: 'en', hubs: [] };
+        const localizedTerms =
+          primaryProfile?.nominatimByLang?.[cMeta.lang] ||
+          primaryProfile?.nominatimByLang?.en ||
+          keywordList.slice(0, 2);
+
+        const rotatedTerms = rotateArray(localizedTerms, wave);
+        const hubs = rotateArray(cMeta.hubs || [], wave);
+        const searchPairs = [];
+
+        if (rotatedCountries.length === 1 && cityList.length > 0) {
+          for (const city of cityList.slice(0, 3)) {
+            searchPairs.push({ term: rotatedTerms[0] || keywordList[0], city });
+          }
+          if (rotatedTerms[1]) {
+            searchPairs.push({ term: rotatedTerms[1], city: cityList[0] });
+          }
+        } else {
+          // Broad country query + top commercial hub query for maximum SME coverage!
+          searchPairs.push({ term: rotatedTerms[0] || keywordList[0], city: '' });
+          if (rotatedCountries.length <= 5 && hubs[0]) {
+            searchPairs.push({ term: rotatedTerms[1] || rotatedTerms[0] || keywordList[0], city: hubs[0] });
+          }
+        }
+
+        for (const pair of searchPairs) {
+          if (isStopped() || nomCollected >= nominatimBudget) break;
+          markCountryTouched(code);
+          const nomItems = await queryNominatimGlobal({
+            keyword: pair.term,
+            city: pair.city,
+            countryCode: code,
+          });
+          let added = 0;
+          for (const item of nomItems) {
+            if (addCandidate(item, 'nominatim')) {
+              added++;
+              nomCollected++;
+            }
+          }
+          progress.candidatesFound = candidateMap.size;
+          if (added > 0) {
+            const label = pair.city ? `${cMeta.name} / ${pair.city}` : cMeta.name;
+            pushLog(`[Nominatim] ${label} ("${pair.term}"): +${added} işletme bulundu.`);
+          }
+          await sleep(1050);
+        }
+      }
+    };
+
+    const runWebStage = async () => {
+      let webCollected = 0;
+      let openWebAvailable = true;
+      for (const code of rotatedCountries.slice(0, 8)) {
+        if (isStopped() || !openWebAvailable || webCollected >= webBudget) break;
+        const cMeta = COUNTRY_BY_CODE.get(code) || { name: code, lang: 'en', hubs: [] };
+        const localizedTerms =
+          primaryProfile?.nominatimByLang?.[cMeta.lang] ||
+          primaryProfile?.nominatimByLang?.en ||
+          keywordList;
+        const term = rotateArray(localizedTerms, wave)[0] || keywordList[0] || 'logistics';
+        const locHint =
+          (rotatedCountries.length === 1 && cityList[0]) ||
+          (cMeta.hubs?.length ? rotateArray(cMeta.hubs, wave)[0] : cMeta.name);
+
+        markCountryTouched(code);
+        const webRes = await queryPublicWebSearch({
+          keyword: term,
+          locationHint: locHint,
+          countryCode: code,
+          lang: cMeta.lang,
+        });
+
+        if (webRes.blocked) {
+          openWebAvailable = false;
+          pushLog('[Web Keşfi] Harici web araması hız sınırında; Wikidata, OSM ve Nominatim ile devam ediliyor.');
+          break;
+        }
+
+        let added = 0;
+        for (const item of webRes.items) {
+          if (addCandidate(item, 'web')) {
+            added++;
+            webCollected++;
+          }
+        }
+        progress.candidatesFound = candidateMap.size;
+        if (added > 0) {
+          pushLog(`[Web Keşfi] ${cMeta.name} (${locHint}): +${added} yeni firma sitesi bulundu.`);
+        }
+        await sleep(650);
+      }
+    };
+
+    await Promise.all([
+      runWikidataStage(),
+      runOverpassStage(),
+      runNominatimStage(),
+      runWebStage(),
+    ]);
+
+    // =========================================================================
+    // STAGE 5: Balanced Multi-Country Website Deep Crawling + MX Verification
+    // =========================================================================
     const candidates = balanceCandidatesByCountry(Array.from(candidateMap.values()));
 
-    if (!ctrl.cancelled) {
+    if (!isStopped()) {
       progress.stage = `${candidates.length} firmanın web sitelerinden çok dilli iletişim & MX doğrulaması yapılıyor...`;
       pushLog(
-        `Web tarama & MX doğrulama başladı (${candidates.length} dengelenmiş aday, hedef: ${maxLeads}).`
+        `Web tarama & MX doğrulama başladı (${candidates.length} aday · hedef: ${maxLeads} doğrulanmış e-posta).`
       );
     }
 
-    const CONCURRENCY = 7;
+    const CONCURRENCY = 10;
+    const emailsPerCompany = multiEmailPerCompany ? 3 : 1;
     let index = 0;
 
     async function worker() {
-      while (!ctrl.cancelled && index < candidates.length && progress.leadsAdded < maxLeads) {
+      while (!isStopped() && index < candidates.length && progress.leadsAdded < maxLeads) {
         const current = candidates[index++];
         if (!current) break;
 
-        let email = current.directEmail;
-        let phone = current.phone || '';
-        let source = current.source;
-
-        if (!email && current.website) {
-          progress.sitesScanned++;
-          const extracted = await extractContactFromWebsite(current.website, current.lang || 'en');
-          email = extracted.email;
-          if (!phone && extracted.phone) phone = extracted.phone;
-          source = current.source === 'wikidata' ? 'wikidata+web' : 'web_crawl';
-        }
-
-        if (!email || !isValidBusinessEmail(email)) {
-          progress.invalidSkipped++;
-          continue;
-        }
-
-        const normalizedEmail = email.trim().toLowerCase();
-        if (await isEmailSuppressed(normalizedEmail)) {
-          progress.duplicatesSkipped++;
-          continue;
-        }
-
-        const mxOk = await verifyEmailMx(normalizedEmail);
-        if (!mxOk) {
-          progress.invalidSkipped++;
-          continue;
-        }
-
-        let hostname = '';
         try {
-          if (current.website) hostname = new URL(current.website).hostname;
+          let foundEmails = current.directEmail ? [current.directEmail] : [];
+          let phone = current.phone || '';
+          let source = current.source;
+
+          // If we don't have an email yet — OR multi-email mode is on and we have a website — crawl website
+          if (current.website && (foundEmails.length === 0 || (multiEmailPerCompany && foundEmails.length < 2))) {
+            progress.sitesScanned++;
+            const extracted = await extractContactFromWebsite(
+              current.website,
+              current.lang || 'en',
+              emailsPerCompany
+            );
+            for (const e of extracted.emails) {
+              if (!foundEmails.includes(e)) foundEmails.push(e);
+            }
+            if (!phone && extracted.phone) phone = extracted.phone;
+            if (extracted.emails.length > 0 && !current.directEmail) {
+              source =
+                current.source === 'wikidata'
+                  ? 'wikidata+web'
+                  : current.source === 'open_web'
+                  ? 'open_web'
+                  : 'web_crawl';
+            }
+          }
+
+          foundEmails = Array.from(new Set(foundEmails))
+            .map((e) => String(e || '').trim().toLowerCase())
+            .filter((e) => isValidBusinessEmail(e))
+            .slice(0, emailsPerCompany);
+
+          if (foundEmails.length === 0) {
+            progress.invalidSkipped++;
+            continue;
+          }
+
+          let hostname = '';
+          try {
+            if (current.website) hostname = new URL(current.website).hostname;
+          } catch {
+            // ignore
+          }
+
+          for (const normalizedEmail of foundEmails) {
+            if (isStopped() || progress.leadsAdded >= maxLeads) break;
+
+            if (knownEmails.has(normalizedEmail)) {
+              progress.duplicatesSkipped++;
+              continue;
+            }
+
+            const mxOk = await verifyEmailMx(normalizedEmail);
+            if (!mxOk) {
+              progress.invalidSkipped++;
+              continue;
+            }
+
+            // Optimistically mark to avoid concurrent duplicate inserts across workers
+            knownEmails.add(normalizedEmail);
+
+            const score = computeLeadScore({
+              email: normalizedEmail,
+              siteHostname: hostname,
+              mxVerified: true,
+              phone,
+              website: current.website,
+            });
+
+            const res = await dbRun(
+              `INSERT OR IGNORE INTO leads (
+                campaign_id, company_name, email, website, phone, city, country, sector,
+                source, mx_verified, quality_score, status, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'pending', ?)`,
+              campaignId,
+              current.company_name,
+              normalizedEmail,
+              current.website || '',
+              phone,
+              current.city || '',
+              current.country || countryCodes[0],
+              campaign.sector || keywordList[0],
+              source,
+              score,
+              new Date().toISOString()
+            );
+
+            if (res.changes > 0) {
+              progress.leadsAdded++;
+              pushLog(`✓ [${current.country}] ${current.company_name} → ${normalizedEmail} (Skor: ${score})`);
+            } else {
+              progress.duplicatesSkipped++;
+            }
+          }
         } catch {
-          // ignore
-        }
-
-        const score = computeLeadScore({
-          email: normalizedEmail,
-          siteHostname: hostname,
-          mxVerified: true,
-          phone,
-          website: current.website,
-        });
-
-        const res = await dbRun(
-          `INSERT OR IGNORE INTO leads (
-            campaign_id, company_name, email, website, phone, city, country, sector,
-            source, mx_verified, quality_score, status, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'pending', ?)`,
-          campaignId,
-          current.company_name,
-          normalizedEmail,
-          current.website || '',
-          phone,
-          current.city || '',
-          current.country || countryCodes[0],
-          campaign.sector || keywordList[0],
-          source,
-          score,
-          new Date().toISOString()
-        );
-
-        if (res.changes > 0) {
-          progress.leadsAdded++;
-          pushLog(`✓ [${current.country}] ${current.company_name} → ${normalizedEmail} (Skor: ${score})`);
-        } else {
-          progress.duplicatesSkipped++;
+          // Never let a single malformed site or network glitch kill a worker
+          progress.invalidSkipped++;
         }
       }
     }
@@ -954,6 +1418,8 @@ export async function runLeadDiscovery({
     const finalStatus = ctrl.cancelled ? 'cancelled' : 'completed';
     const summary = ctrl.cancelled
       ? `Tarama durduruldu: ${progress.leadsAdded} doğrulanmış yeni e-posta kaydedildi (${progress.sitesScanned} site tarandı).`
+      : Date.now() > deadline
+      ? `Süre sınırında güvenle tamamlandı: ${progress.leadsAdded} doğrulanmış e-posta eklendi (${progress.sitesScanned} site tarandı).`
       : `${countryLabels}: ${candidates.length} aday incelendi, ${progress.sitesScanned} site tarandı, ${progress.leadsAdded} doğrulanmış kurumsal e-posta eklendi (${progress.duplicatesSkipped} mükerrer atlandı).`;
 
     progress.status = finalStatus;
@@ -961,18 +1427,20 @@ export async function runLeadDiscovery({
     progress.finishedAt = finishedAt;
     pushLog(summary);
 
-    await dbRun(
-      `UPDATE discovery_runs
-       SET status = ?, sites_scanned = ?, leads_found = ?, duplicates_skipped = ?, log_summary = ?, finished_at = ?
-       WHERE id = ?`,
-      finalStatus,
-      progress.sitesScanned,
-      progress.leadsAdded,
-      progress.duplicatesSkipped,
-      summary,
-      finishedAt,
-      runId
-    );
+    if (runId > 0) {
+      await dbRun(
+        `UPDATE discovery_runs
+         SET status = ?, sites_scanned = ?, leads_found = ?, duplicates_skipped = ?, log_summary = ?, finished_at = ?
+         WHERE id = ?`,
+        finalStatus,
+        progress.sitesScanned,
+        progress.leadsAdded,
+        progress.duplicatesSkipped,
+        summary,
+        finishedAt,
+        runId
+      ).catch(() => {});
+    }
 
     await dbRun(
       `UPDATE campaigns SET last_discovery_at = ?, countries = ?, updated_at = ? WHERE id = ?`,
@@ -980,7 +1448,7 @@ export async function runLeadDiscovery({
       countryCodes.join(','),
       finishedAt,
       campaignId
-    );
+    ).catch(() => {});
 
     return progress;
   } catch (err) {
@@ -991,14 +1459,48 @@ export async function runLeadDiscovery({
     progress.finishedAt = finishedAt;
     pushLog(`Hata: ${message}`);
 
-    await dbRun(
-      `UPDATE discovery_runs SET status = 'failed', log_summary = ?, finished_at = ? WHERE id = ?`,
-      message,
-      finishedAt,
-      runId
-    );
-    throw err;
+    if (runId > 0) {
+      await dbRun(
+        `UPDATE discovery_runs SET status = 'failed', log_summary = ?, finished_at = ? WHERE id = ?`,
+        message,
+        finishedAt,
+        runId
+      ).catch(() => {});
+    }
+    return progress;
   } finally {
     cancelTokens.delete(campaignId);
   }
+}
+
+// Backwards-compatible wrapper used by scheduler.mjs auto-discovery
+export async function runLeadDiscovery({
+  campaignId,
+  keywords,
+  cities,
+  countries,
+  maxLeads = 40,
+  multiEmailPerCompany = true,
+}) {
+  const campaign = await dbGet('SELECT * FROM campaigns WHERE id = ?', campaignId);
+  if (!campaign) {
+    throw new Error('Kampanya bulunamadı.');
+  }
+  const keywordList = String(keywords !== undefined ? keywords : campaign.keywords || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (keywordList.length === 0) {
+    throw new Error('En az bir sektör veya anahtar kelime girin.');
+  }
+
+  const { promise } = startLeadDiscoveryJob({
+    campaign,
+    keywords,
+    cities,
+    countries,
+    maxLeads,
+    multiEmailPerCompany,
+  });
+  return await promise;
 }

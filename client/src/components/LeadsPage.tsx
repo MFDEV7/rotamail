@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Ban,
   CalendarPlus,
   Check,
@@ -27,7 +28,9 @@ import {
   type DiscoveryProgress,
   type Lead,
   formatDateTimeTR,
+  normalizeDiscoveryProgress,
   toLocalDateTimeInput,
+  toSafeIsoDate,
 } from '@/lib/api';
 
 interface LeadsPageProps {
@@ -53,11 +56,14 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
   const [allCountries, setAllCountries] = useState<CountryItem[]>([]);
   const [countryGroups, setCountryGroups] = useState<CountryGroup[]>([]);
   const [countrySearch, setCountrySearch] = useState('');
+  const [regionFilter, setRegionFilter] = useState('all');
   const [showAllCountries, setShowAllCountries] = useState(false);
 
-  const [maxLeads, setMaxLeads] = useState(40);
+  const [maxLeads, setMaxLeads] = useState(60);
+  const [multiEmailPerCompany, setMultiEmailPerCompany] = useState(true);
   const [progress, setProgress] = useState<DiscoveryProgress | null>(null);
   const [discovering, setDiscovering] = useState(false);
+  const nullPollCountRef = useRef(0);
 
   const [leads, setLeads] = useState<Lead[]>([]);
   const [statusFilter, setStatusFilter] = useState('all');
@@ -87,8 +93,8 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
     api
       .getDiscoveryCountries()
       .then((res) => {
-        setAllCountries(res.countries);
-        setCountryGroups(res.groups);
+        setAllCountries(Array.isArray(res?.countries) ? res.countries : []);
+        setCountryGroups(Array.isArray(res?.groups) ? res.groups : []);
       })
       .catch(() => {});
   }, []);
@@ -97,8 +103,8 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
     if (!selectedCampaignId && campaigns.length > 0) {
       const first = campaigns[0];
       setSelectedCampaignId(first.id);
-      setKeywords(first.keywords);
-      setCities(first.cities);
+      setKeywords(first.keywords || '');
+      setCities(first.cities || '');
       if (first.countries) {
         const parsed = first.countries
           .split(',')
@@ -114,8 +120,8 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
     setSelectedIds([]);
     const camp = campaigns.find((c) => c.id === id);
     if (camp) {
-      setKeywords(camp.keywords);
-      setCities(camp.cities);
+      setKeywords(camp.keywords || '');
+      setCities(camp.cities || '');
       if (camp.countries) {
         const parsed = camp.countries
           .split(',')
@@ -133,13 +139,17 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
 
   const visibleCountries = useMemo(() => {
     const q = countrySearch.trim().toLowerCase();
-    const list = q
-      ? allCountries.filter(
-          (c) => c.name.toLowerCase().includes(q) || c.code.toLowerCase().includes(q)
-        )
-      : allCountries;
-    return showAllCountries || q ? list : list.slice(0, 16);
-  }, [allCountries, countrySearch, showAllCountries]);
+    let list = allCountries;
+    if (regionFilter !== 'all') {
+      list = list.filter((c) => c.region === regionFilter);
+    }
+    if (q) {
+      list = list.filter(
+        (c) => c.name.toLowerCase().includes(q) || c.code.toLowerCase().includes(q)
+      );
+    }
+    return showAllCountries || q || regionFilter !== 'all' ? list : list.slice(0, 24);
+  }, [allCountries, countrySearch, regionFilter, showAllCountries]);
 
   const toggleCountry = (code: string) => {
     setSelectedCountries((prev) =>
@@ -159,6 +169,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
   };
 
   const selectAllCountries = () => {
+    if (allCountries.length === 0) return;
     setSelectedCountries(allCountries.map((c) => c.code));
   };
 
@@ -174,8 +185,9 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
         country: countryFilter,
         search,
       });
-      setLeads(rows);
-      setSelectedIds((prev) => prev.filter((id) => rows.some((r) => r.id === id)));
+      const safeRows = Array.isArray(rows) ? rows : [];
+      setLeads(safeRows);
+      setSelectedIds((prev) => prev.filter((id) => safeRows.some((r) => r.id === id)));
     } catch {
       // ignore transient
     }
@@ -193,24 +205,36 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       try {
         const res = await api.getDiscoveryStatus(selectedCampaignId);
         if (stop) return;
-        if (res.state) {
-          setProgress(res.state);
-          const running = res.state.status === 'running';
+        const normalized = normalizeDiscoveryProgress(res?.state, selectedCampaignId);
+        if (normalized) {
+          nullPollCountRef.current = 0;
+          setProgress(normalized);
+          const running = normalized.status === 'running';
           setDiscovering(running);
           if (!running) {
             loadLeads();
             onGlobalRefresh();
           }
+        } else if (discovering) {
+          nullPollCountRef.current += 1;
+          if (nullPollCountRef.current >= 2) {
+            setDiscovering(false);
+            loadLeads();
+            onGlobalRefresh();
+            onToast(
+              'Sunucu yeniden başlatıldığı için aktif tarama durumu sıfırlandı; kaydedilen firmalar yüklendi.'
+            );
+          }
         }
       } catch {
-        // ignore
+        // transient network hiccup — keep polling until recovered
       }
     };
 
     poll();
     if (!discovering) return;
 
-    const iv = setInterval(poll, 1400);
+    const iv = setInterval(poll, 1500);
     return () => {
       stop = true;
       clearInterval(iv);
@@ -226,17 +250,29 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       onToast('En az bir hedef ülke seçin.', 'err');
       return;
     }
+    if (!keywords.trim()) {
+      onToast('Lütfen en az bir sektör veya anahtar kelime yazın (ör. lojistik, nakliye).', 'err');
+      return;
+    }
     try {
+      nullPollCountRef.current = 0;
       setDiscovering(true);
       const res = await api.startDiscovery({
         campaignId: selectedCampaignId,
-        keywords,
-        cities,
+        keywords: keywords.trim(),
+        cities: cities.trim(),
         countries: selectedCountries,
-        maxLeads,
+        maxLeads: Math.min(500, Math.max(5, Number(maxLeads) || 60)),
+        multiEmailPerCompany,
       });
-      setProgress(res.state);
-      onToast(`${selectedCountries.length} ülke için 3 motorlu küresel tarama başlatıldı.`);
+      const normalized = normalizeDiscoveryProgress(res?.state, selectedCampaignId);
+      if (normalized) {
+        setProgress(normalized);
+        setDiscovering(normalized.status === 'running');
+      } else {
+        setDiscovering(false);
+      }
+      onToast(`${selectedCountries.length} ülke için 4 motorlu küresel tarama başlatıldı.`);
     } catch (err) {
       setDiscovering(false);
       onToast(err instanceof Error ? err.message : 'Tarama başlatılamadı', 'err');
@@ -319,13 +355,15 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
 
   const handleSaveManual = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!selectedCampaignId) {
+      onToast('Önce bir kampanya seçin.', 'err');
+      return;
+    }
     try {
       await api.createLead({
         campaignId: selectedCampaignId,
         ...manualForm,
-        scheduled_for: manualForm.scheduled_for
-          ? new Date(manualForm.scheduled_for).toISOString()
-          : null,
+        scheduled_for: toSafeIsoDate(manualForm.scheduled_for),
       });
       setShowManualModal(false);
       setManualForm({
@@ -346,6 +384,10 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
 
   const handleImportCsv = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!selectedCampaignId) {
+      onToast('Önce bir kampanya seçin.', 'err');
+      return;
+    }
     try {
       const res = await api.importCsv(selectedCampaignId, csvText);
       setShowCsvModal(false);
@@ -361,17 +403,18 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
   const handleSaveLeadSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
     if (bulkScheduleOpen) {
-      if (!scheduleDateInput) {
-        onToast('Lütfen bir tarih ve saat seçin.', 'err');
+      const iso = toSafeIsoDate(scheduleDateInput);
+      if (!iso) {
+        onToast('Lütfen geçerli bir tarih ve saat seçin.', 'err');
         return;
       }
-      await handleBulkAction('schedule', new Date(scheduleDateInput).toISOString());
+      await handleBulkAction('schedule', iso);
       return;
     }
     if (!scheduleLead) return;
     try {
       await api.updateLead(scheduleLead.id, {
-        scheduled_for: scheduleDateInput ? new Date(scheduleDateInput).toISOString() : null,
+        scheduled_for: toSafeIsoDate(scheduleDateInput),
       });
       onToast(
         scheduleDateInput
@@ -387,17 +430,25 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
   };
 
   const handleUnsubscribe = async (lead: Lead) => {
-    await api.unsubscribeLead(lead.id);
-    onToast(`${lead.email} kara listeye alındı; bir daha mail gitmeyecek.`);
-    loadLeads();
-    onGlobalRefresh();
+    try {
+      await api.unsubscribeLead(lead.id);
+      onToast(`${lead.email} kara listeye alındı; bir daha mail gitmeyecek.`);
+      loadLeads();
+      onGlobalRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Kara listeye alınamadı', 'err');
+    }
   };
 
   const handleDelete = async (lead: Lead) => {
-    await api.deleteLead(lead.id);
-    onToast(`${lead.company_name} listeden silindi.`);
-    loadLeads();
-    onGlobalRefresh();
+    try {
+      await api.deleteLead(lead.id);
+      onToast(`${lead.company_name} listeden silindi.`);
+      loadLeads();
+      onGlobalRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Kayıt silinemedi', 'err');
+    }
   };
 
   const toggleSelectAll = () => {
@@ -428,7 +479,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
-          <div className="kicker mb-1">02 / 3 Motorlu Küresel Firma &amp; E-posta Tarayıcı</div>
+          <div className="kicker mb-1">02 / 4 Motorlu Küresel Firma &amp; E-posta Tarayıcı</div>
           <h1 className="text-2xl sm:text-[32px] font-bold tracking-tight leading-tight">
             Hedef Kitle Bulucu
           </h1>
@@ -467,10 +518,10 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
               Dünya Çapında Otomatik Firma &amp; İletişim Keşfi
             </h2>
             <p className="text-[13.5px] text-muted mt-0.5">
-              <strong>Wikidata + OpenStreetMap (Bölgesel Liman/Sanayi Merkezleri) + Nominatim</strong>{' '}
-              üçlü motoruyla {allCountries.length || 95} ülkeden firmaları bulur; çok dilli iletişim
-              ve JSON-LD verilerinden kurumsal e-postaları ayıklayıp MX doğrulaması ve kalite skoru
-              çıkarır.
+              <strong>Wikidata + OpenStreetMap + Nominatim + Açık Web Keşfi</strong> dörtlü
+              motoruyla dünyanın <strong>{allCountries.length || 200}</strong> ülkesinden firmaları
+              tarar; çok dilli iletişim ve JSON-LD verilerinden satış/operasyon/info kurumsal
+              e-postalarını çıkarıp DNS MX doğrulaması yapar.
             </p>
           </div>
           <span className="font-mono text-[11px] px-2.5 py-1 rounded-full bg-surface-subtle border border-border text-ink self-start md:self-center shrink-0">
@@ -525,24 +576,38 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
             })}
           </div>
 
-          {/* Individual Country Picker + Search */}
+          {/* Individual Country Picker + Region Filter + Search */}
           <div className="pt-2 border-t border-border space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="relative w-full sm:w-64">
-                <Search
-                  size={13}
-                  className="absolute left-3 top-1/2 -translate-y-1/2 text-muted pointer-events-none"
-                />
-                <input
-                  type="text"
-                  value={countrySearch}
-                  onChange={(e) => setCountrySearch(e.target.value)}
-                  placeholder="Ülke ara (Almanya, DE, Brezilya, ABD...)"
-                  className="field-input pl-9 py-1 text-[12.5px]"
-                />
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                <div className="relative w-full sm:w-64">
+                  <Search
+                    size={13}
+                    className="absolute left-3 top-1/2 -translate-y-1/2 text-muted pointer-events-none"
+                  />
+                  <input
+                    type="text"
+                    value={countrySearch}
+                    onChange={(e) => setCountrySearch(e.target.value)}
+                    placeholder="Ülke ara (Almanya, DE, Japonya, ABD...)"
+                    className="field-input pl-9 py-1 text-[12.5px]"
+                  />
+                </div>
+                <select
+                  value={regionFilter}
+                  onChange={(e) => setRegionFilter(e.target.value)}
+                  className="field-input w-auto py-1 text-[12.5px]"
+                >
+                  <option value="all">Tüm Bölgeler ({allCountries.length})</option>
+                  {countryGroups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.label} ({g.codes.length})
+                    </option>
+                  ))}
+                </select>
               </div>
 
-              {!countrySearch && allCountries.length > 16 && (
+              {!countrySearch && regionFilter === 'all' && allCountries.length > 24 && (
                 <button
                   type="button"
                   onClick={() => setShowAllCountries((v) => !v)}
@@ -550,7 +615,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                 >
                   {showAllCountries
                     ? 'Daha az ülke göster'
-                    : `Tüm ülkeleri göster (${allCountries.length})`}
+                    : `Tüm ülkeleri listele (${allCountries.length})`}
                 </button>
               )}
             </div>
@@ -625,11 +690,11 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
           </div>
 
           <div className="md:col-span-2">
-            <label className="block kicker mb-1.5">Hedef Adet (5–250)</label>
+            <label className="block kicker mb-1.5">Hedef Adet (5–500)</label>
             <input
               type="number"
               min={5}
-              max={250}
+              max={500}
               value={maxLeads}
               onChange={(e) => setMaxLeads(Number(e.target.value))}
               className="field-input font-mono tabular-nums"
@@ -637,21 +702,34 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="text-[12.5px] text-muted">
-            Seçili ülkeler:{' '}
-            <strong className="text-ink">
-              {selectedCountries.length === 0
-                ? 'Yok'
-                : selectedCountries
-                    .slice(0, 7)
-                    .map((c) => countryNameMap.get(c) || c)
-                    .join(', ') +
-                  (selectedCountries.length > 7 ? ` +${selectedCountries.length - 7} ülke` : '')}
-            </strong>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1.5">
+            <div className="text-[12.5px] text-muted">
+              Seçili ülkeler:{' '}
+              <strong className="text-ink">
+                {selectedCountries.length === 0
+                  ? 'Yok'
+                  : selectedCountries
+                      .slice(0, 7)
+                      .map((c) => countryNameMap.get(c) || c)
+                      .join(', ') +
+                    (selectedCountries.length > 7 ? ` +${selectedCountries.length - 7} ülke` : '')}
+              </strong>
+            </div>
+            <label className="inline-flex items-center gap-2 text-[12.5px] text-muted cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={multiEmailPerCompany}
+                onChange={(e) => setMultiEmailPerCompany(e.target.checked)}
+                className="accent-[var(--accent)]"
+              />
+              <span>
+                Firmadan çoklu departman e-postası al (satış, operasyon, ihracat, info — maks. 3/firma)
+              </span>
+            </label>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             {discovering && (
               <button type="button" onClick={stopDiscovery} className="btn-secondary text-danger">
                 <Square size={13} />
@@ -679,49 +757,57 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
           </div>
         </div>
 
-        {/* Live Discovery Console */}
-        {progress && (
-          <div className="rounded-[8px] border border-border bg-surface-subtle p-4 space-y-3">
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-[13.5px] font-semibold">
-                {progress.status === 'running' ? (
-                  <Loader2 size={15} className="animate-spin text-accent shrink-0" />
-                ) : (
-                  <CheckCircle2 size={15} className="text-success shrink-0" />
-                )}
-                <span>{progress.stage}</span>
-              </div>
-              <div className="flex flex-wrap items-center gap-3 font-mono text-[11.5px] tabular-nums">
-                {progress.sources && (
+        {/* Live Discovery Console (100% defensive against partial states) */}
+        {progress && (() => {
+          const safeLogs = Array.isArray(progress.recentLogs) ? progress.recentLogs : [];
+          const src = progress.sources || { wikidata: 0, overpass: 0, nominatim: 0, web: 0 };
+          return (
+            <div className="rounded-[8px] border border-border bg-surface-subtle p-4 space-y-3">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[13.5px] font-semibold">
+                  {progress.status === 'running' ? (
+                    <Loader2 size={15} className="animate-spin text-accent shrink-0" />
+                  ) : progress.status === 'failed' ? (
+                    <AlertCircle size={15} className="text-danger shrink-0" />
+                  ) : (
+                    <CheckCircle2 size={15} className="text-success shrink-0" />
+                  )}
+                  <span>{progress.stage || 'Tarama işleniyor...'}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-3 font-mono text-[11.5px] tabular-nums">
                   <span className="text-muted">
-                    WD:{progress.sources.wikidata} · OSM:{progress.sources.overpass} · NOM:
-                    {progress.sources.nominatim}
+                    WD:{src.wikidata ?? 0} · OSM:{src.overpass ?? 0} · NOM:{src.nominatim ?? 0} · WEB:{src.web ?? 0}
                   </span>
-                )}
-                <span>
-                  Site: <strong>{progress.sitesScanned}</strong>
-                </span>
-                <span className="text-success">
-                  Eklenen: <strong>{progress.leadsAdded}</strong>
-                </span>
-                <span className="text-muted">
-                  Mükerrer: <strong>{progress.duplicatesSkipped}</strong>
-                </span>
+                  {progress.countriesTotal ? (
+                    <span className="text-muted">
+                      Ülke: <strong>{progress.countriesScanned ?? 0}/{progress.countriesTotal}</strong>
+                    </span>
+                  ) : null}
+                  <span>
+                    Site: <strong>{progress.sitesScanned ?? 0}</strong>
+                  </span>
+                  <span className="text-success">
+                    Eklenen: <strong>{progress.leadsAdded ?? 0}</strong>
+                  </span>
+                  <span className="text-muted">
+                    Mükerrer: <strong>{progress.duplicatesSkipped ?? 0}</strong>
+                  </span>
+                </div>
               </div>
-            </div>
 
-            {progress.recentLogs.length > 0 && (
-              <div className="max-h-40 overflow-y-auto rounded-[6px] bg-bg border border-border p-2.5 font-mono text-[11.5px] space-y-1">
-                {progress.recentLogs.map((l, idx) => (
-                  <div key={idx} className="flex gap-2">
-                    <span className="text-muted shrink-0">{l.time}</span>
-                    <span className="text-ink break-all">{l.message}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
+              {safeLogs.length > 0 && (
+                <div className="max-h-44 overflow-y-auto rounded-[6px] bg-bg border border-border p-2.5 font-mono text-[11.5px] space-y-1">
+                  {safeLogs.map((l, idx) => (
+                    <div key={idx} className="flex gap-2">
+                      <span className="text-muted shrink-0">{l.time}</span>
+                      <span className="text-ink break-all">{l.message}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Leads List */}
