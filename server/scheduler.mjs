@@ -145,6 +145,8 @@ export async function runSchedulerTick() {
       now.toISOString()
     );
 
+    const campaignsWithActiveDueSlot = new Set();
+
     for (const dueSlot of dueSlots) {
       const campaign = await dbGet('SELECT * FROM campaigns WHERE id = ?', dueSlot.campaign_id);
       if (!campaign) {
@@ -165,7 +167,9 @@ export async function runSchedulerTick() {
       const lastSentMs = campaign.last_sent_at ? new Date(campaign.last_sent_at).getTime() : 0;
       const spacingMs = Math.max(10, Number(dueSlot.spacing_seconds) || 30) * 1000;
       if (now.getTime() - lastSentMs < spacingMs) {
-        // Respect this slot's spacing without starving other due slots!
+        // Respect this slot's spacing without starving other due slots,
+        // and reserve this campaign so interval mode cannot steal its turn and reset last_sent_at
+        campaignsWithActiveDueSlot.add(campaign.id);
         continue;
       }
 
@@ -208,6 +212,7 @@ export async function runSchedulerTick() {
     );
 
     for (const campaign of activeCampaigns) {
+      if (campaignsWithActiveDueSlot.has(campaign.id)) continue;
       if (campaign.start_date && new Date(campaign.start_date) > now) continue;
       if (campaign.end_date && new Date(campaign.end_date) < now) continue;
       if (!isWithinSendWindow(campaign.send_window_start, campaign.send_window_end, now)) continue;

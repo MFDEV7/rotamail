@@ -220,8 +220,16 @@ export async function dispatchEmailToLead({ campaign, lead }) {
   let claimed = false;
 
   try {
+    // Never mutate or re-process an already delivered or in-flight lead
+    if (lead.status === 'sent' || lead.status === 'sending') {
+      return { status: 'skipped', reason: 'Alıcı zaten gönderildi veya işleniyor' };
+    }
+
     if (await isEmailSuppressed(recipientEmail)) {
-      await dbRun(`UPDATE leads SET status = 'unsubscribed' WHERE id = ?`, lead.id);
+      await dbRun(
+        `UPDATE leads SET status = 'unsubscribed' WHERE id = ? AND status NOT IN ('sent', 'sending')`,
+        lead.id
+      );
       await dbRun(
         `INSERT INTO dispatch_logs (
           campaign_id, campaign_name, lead_id, company_name, recipient_email,
@@ -242,7 +250,7 @@ export async function dispatchEmailToLead({ campaign, lead }) {
 
     if (campaign.single_send_only && (await hasEverBeenSent(recipientEmail, campaign.id))) {
       await dbRun(
-        `UPDATE leads SET status = 'skipped', error_message = ? WHERE id = ?`,
+        `UPDATE leads SET status = 'skipped', error_message = ? WHERE id = ? AND status NOT IN ('sent', 'sending')`,
         'Tek seferlik kuralı: Daha önce gönderildi',
         lead.id
       );

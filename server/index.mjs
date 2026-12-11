@@ -235,12 +235,10 @@ function isValidHHMM(val) {
   return h >= 0 && h <= 23 && min >= 0 && min <= 59;
 }
 
-// RFC 4180 field-boundary quote-aware CSV line parser supporting ; , | and tab delimiters
-// without splitting inside quoted fields or letting mid-field quotes swallow columns
-function parseCsvLine(line) {
+function detectCsvDelimiter(line) {
   const str = String(line || '').replace(/^\uFEFF/, '');
   const delimiters = [';', '\t', '|', ','];
-  let chosen = ';';
+  let chosen = null;
   let bestCount = 0;
   for (const delim of delimiters) {
     let inQ = false;
@@ -271,7 +269,15 @@ function parseCsvLine(line) {
       chosen = delim;
     }
   }
-  if (bestCount === 0) {
+  return chosen;
+}
+
+// RFC 4180 field-boundary quote-aware CSV line parser supporting ; , | and tab delimiters
+// without splitting inside quoted fields or letting mid-field quotes swallow columns
+function parseCsvLine(line, forcedDelimiter = null) {
+  const str = String(line || '').replace(/^\uFEFF/, '');
+  const chosen = forcedDelimiter || detectCsvDelimiter(str);
+  if (!chosen) {
     const trimmed = str.trim();
     if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
       return [trimmed.slice(1, -1).replace(/""/g, '"').trim()];
@@ -1490,9 +1496,11 @@ app.post('/api/leads/import-csv', async (req, res) => {
 
   // Detect optional header row (including Turkish headers & RotaMail's own export.csv format!)
   let headerMap = null;
+  let headerDelimiter = null;
   let dataLines = lines;
   if (lines.length > 0) {
-    const firstCols = parseCsvLine(lines[0].replace(/^\uFEFF/, '')).map(normalizeCsvHeader);
+    const detectedDelim = detectCsvDelimiter(lines[0]);
+    const firstCols = parseCsvLine(lines[0], detectedDelim).map(normalizeCsvHeader);
     const emailAliases = ['eposta', 'epostaadresi', 'email', 'emailaddress', 'mail'];
     const companyAliases = ['firma', 'firmaadi', 'company', 'companyname', 'sirket', 'sirketadi', 'unvan'];
     const metaAliases = [
@@ -1522,6 +1530,7 @@ app.post('/api/leads/import-csv', async (req, res) => {
         city: idxOf(['sehir', 'city']),
         sector: idxOf(['sektor', 'sector']),
       };
+      headerDelimiter = detectedDelim;
       dataLines = lines.slice(1);
     }
   }
@@ -1537,7 +1546,7 @@ app.post('/api/leads/import-csv', async (req, res) => {
   const now = new Date().toISOString();
 
   for (const line of dataLines) {
-    const parts = parseCsvLine(line);
+    const parts = parseCsvLine(line, headerDelimiter);
     let company = '';
     let email = null;
     let phone = '';
