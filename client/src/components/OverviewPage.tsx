@@ -650,11 +650,13 @@ export function OverviewPage({
       {/* Log Detail Modal */}
       {selectedLog && (
         <div
-          className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4 overflow-y-auto"
           onClick={() => setSelectedLog(null)}
         >
           <div
-            className="ledger-card w-full max-w-xl p-6 space-y-4 shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            className="ledger-card w-full max-w-xl max-h-[90dvh] overflow-y-auto p-6 space-y-4 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-4">

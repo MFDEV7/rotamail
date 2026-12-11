@@ -283,12 +283,14 @@ export function Sidebar({
       {/* PWA Install Instructions Modal (iOS Safari / Desktop fallback) */}
       {showInstallHelp && (
         <div
-          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 overflow-y-auto"
           onClick={() => setShowInstallHelp(false)}
         >
           <div
+            role="dialog"
+            aria-modal="true"
             onClick={(e) => e.stopPropagation()}
-            className="ledger-card w-full max-w-md p-6 space-y-4 shadow-2xl"
+            className="ledger-card w-full max-w-md max-h-[90dvh] overflow-y-auto p-6 space-y-4 shadow-2xl"
           >
             <div className="flex items-start justify-between gap-3">
               <div>

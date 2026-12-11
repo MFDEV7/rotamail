@@ -1301,13 +1301,15 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       {/* Manual Lead Modal */}
       {showManualModal && (
         <div
-          className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4 overflow-y-auto"
           onClick={() => setShowManualModal(false)}
         >
           <form
+            role="dialog"
+            aria-modal="true"
             onSubmit={handleSaveManual}
             onClick={(e) => e.stopPropagation()}
-            className="ledger-card w-full max-w-md p-6 space-y-4 shadow-2xl"
+            className="ledger-card w-full max-w-md max-h-[90dvh] overflow-y-auto p-6 space-y-4 shadow-2xl"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-bold">Manuel Firma Ekle</h3>
@@ -1404,13 +1406,15 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       {/* CSV Modal */}
       {showCsvModal && (
         <div
-          className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4 overflow-y-auto"
           onClick={() => setShowCsvModal(false)}
         >
           <form
+            role="dialog"
+            aria-modal="true"
             onSubmit={handleImportCsv}
             onClick={(e) => e.stopPropagation()}
-            className="ledger-card w-full max-w-lg p-6 space-y-4 shadow-2xl"
+            className="ledger-card w-full max-w-lg max-h-[90dvh] overflow-y-auto p-6 space-y-4 shadow-2xl"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-bold">CSV / Liste İçe Aktar</h3>
@@ -1453,16 +1457,18 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       {/* Individual or Bulk Schedule Modal */}
       {(scheduleLead || bulkScheduleOpen) && (
         <div
-          className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4 overflow-y-auto"
           onClick={() => {
             setScheduleLead(null);
             setBulkScheduleOpen(false);
           }}
         >
           <form
+            role="dialog"
+            aria-modal="true"
             onSubmit={handleSaveLeadSchedule}
             onClick={(e) => e.stopPropagation()}
-            className="ledger-card w-full max-w-md p-6 space-y-4 shadow-2xl"
+            className="ledger-card w-full max-w-md max-h-[90dvh] overflow-y-auto p-6 space-y-4 shadow-2xl"
           >
             <div className="flex items-center justify-between">
               <div>
