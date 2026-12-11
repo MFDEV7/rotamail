@@ -263,6 +263,7 @@ export async function initDatabase() {
     const migrations = [
       `ALTER TABLE campaigns ADD COLUMN countries TEXT NOT NULL DEFAULT 'TR'`,
       `ALTER TABLE leads ADD COLUMN country TEXT NOT NULL DEFAULT 'TR'`,
+      `ALTER TABLE leads ADD COLUMN quality_score INTEGER NOT NULL DEFAULT 0`,
       `ALTER TABLE discovery_runs ADD COLUMN countries TEXT NOT NULL DEFAULT 'TR'`,
     ];
     for (const sql of migrations) {

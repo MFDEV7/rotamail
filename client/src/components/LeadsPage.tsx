@@ -5,12 +5,16 @@ import {
   Check,
   CheckCircle2,
   Compass,
+  Download,
   ExternalLink,
   Globe,
   Loader2,
+  Phone,
   Plus,
+  RotateCcw,
   Search,
   Send,
+  Square,
   Trash2,
   Upload,
   X,
@@ -23,6 +27,7 @@ import {
   type DiscoveryProgress,
   type Lead,
   formatDateTimeTR,
+  toLocalDateTimeInput,
 } from '@/lib/api';
 
 interface LeadsPageProps {
@@ -50,7 +55,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
   const [countrySearch, setCountrySearch] = useState('');
   const [showAllCountries, setShowAllCountries] = useState(false);
 
-  const [maxLeads, setMaxLeads] = useState(30);
+  const [maxLeads, setMaxLeads] = useState(40);
   const [progress, setProgress] = useState<DiscoveryProgress | null>(null);
   const [discovering, setDiscovering] = useState(false);
 
@@ -59,11 +64,13 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
   const [countryFilter, setCountryFilter] = useState('all');
   const [search, setSearch] = useState('');
   const [sendingId, setSendingId] = useState<number | null>(null);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
 
   // Modals
   const [showManualModal, setShowManualModal] = useState(false);
   const [showCsvModal, setShowCsvModal] = useState(false);
   const [scheduleLead, setScheduleLead] = useState<Lead | null>(null);
+  const [bulkScheduleOpen, setBulkScheduleOpen] = useState(false);
   const [scheduleDateInput, setScheduleDateInput] = useState('');
 
   const [manualForm, setManualForm] = useState({
@@ -104,6 +111,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
 
   const handleCampaignSelect = (id: number) => {
     setSelectedCampaignId(id);
+    setSelectedIds([]);
     const camp = campaigns.find((c) => c.id === id);
     if (camp) {
       setKeywords(camp.keywords);
@@ -130,7 +138,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
           (c) => c.name.toLowerCase().includes(q) || c.code.toLowerCase().includes(q)
         )
       : allCountries;
-    return showAllCountries || q ? list : list.slice(0, 14);
+    return showAllCountries || q ? list : list.slice(0, 16);
   }, [allCountries, countrySearch, showAllCountries]);
 
   const toggleCountry = (code: string) => {
@@ -167,6 +175,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
         search,
       });
       setLeads(rows);
+      setSelectedIds((prev) => prev.filter((id) => rows.some((r) => r.id === id)));
     } catch {
       // ignore transient
     }
@@ -227,12 +236,20 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
         maxLeads,
       });
       setProgress(res.state);
-      onToast(
-        `${selectedCountries.length} ülke için küresel firma taraması başlatıldı.`
-      );
+      onToast(`${selectedCountries.length} ülke için 3 motorlu küresel tarama başlatıldı.`);
     } catch (err) {
       setDiscovering(false);
       onToast(err instanceof Error ? err.message : 'Tarama başlatılamadı', 'err');
+    }
+  };
+
+  const stopDiscovery = async () => {
+    if (!selectedCampaignId) return;
+    try {
+      await api.cancelDiscovery(selectedCampaignId);
+      onToast('Tarama durduruluyor; şimdiye kadar bulunan firmalar korundu.');
+    } catch {
+      // ignore
     }
   };
 
@@ -253,6 +270,50 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
       onToast(err instanceof Error ? err.message : 'Gönderim başarısız', 'err');
     } finally {
       setSendingId(null);
+    }
+  };
+
+  const handleRetryFailed = async () => {
+    try {
+      const res = await api.retryFailedLeads(selectedCampaignId || undefined);
+      onToast(`${res.count} hatalı kayıt tekrar gönderim kuyruğuna alındı.`);
+      loadLeads();
+      onGlobalRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'İşlem başarısız', 'err');
+    }
+  };
+
+  const handleBulkAction = async (
+    action: 'delete' | 'schedule' | 'unsubscribe' | 'reset_pending',
+    scheduledForIso?: string
+  ) => {
+    if (selectedIds.length === 0) return;
+    if (
+      action === 'delete' &&
+      !window.confirm(`Seçili ${selectedIds.length} firma kalıcı olarak silinsin mi?`)
+    ) {
+      return;
+    }
+    try {
+      const res = await api.bulkLeadAction({
+        ids: selectedIds,
+        action,
+        scheduled_for: scheduledForIso,
+      });
+      setSelectedIds([]);
+      setBulkScheduleOpen(false);
+      const labelMap = {
+        delete: `${res.affected} firma silindi.`,
+        schedule: `${res.affected} firma seçtiğin tarihe planlandı.`,
+        unsubscribe: `${res.affected} firma kara listeye alındı.`,
+        reset_pending: `${res.affected} firma tekrar kuyruğa alındı.`,
+      };
+      onToast(labelMap[action]);
+      loadLeads();
+      onGlobalRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Toplu işlem hatası', 'err');
     }
   };
 
@@ -299,6 +360,14 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
 
   const handleSaveLeadSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (bulkScheduleOpen) {
+      if (!scheduleDateInput) {
+        onToast('Lütfen bir tarih ve saat seçin.', 'err');
+        return;
+      }
+      await handleBulkAction('schedule', new Date(scheduleDateInput).toISOString());
+      return;
+    }
     if (!scheduleLead) return;
     try {
       await api.updateLead(scheduleLead.id, {
@@ -331,6 +400,18 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
     onGlobalRefresh();
   };
 
+  const toggleSelectAll = () => {
+    if (selectedIds.length === leads.length) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(leads.map((l) => l.id));
+    }
+  };
+
+  const toggleRowSelect = (id: number) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
   const discoveredCountryCodes = useMemo(() => {
     const s = new Set<string>();
     for (const l of leads) {
@@ -339,25 +420,32 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
     return Array.from(s).sort();
   }, [leads]);
 
+  const failedCount = useMemo(() => leads.filter((l) => l.status === 'failed').length, [leads]);
+  const exportUrl = `/api/leads/export.csv?campaignId=${selectedCampaignId || 'all'}&country=${countryFilter}&status=${statusFilter}`;
+
   return (
     <div className="space-y-6">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
-          <div className="kicker mb-1">02 / Küresel &amp; Çok Dilli Firma Tarayıcı</div>
+          <div className="kicker mb-1">02 / 3 Motorlu Küresel Firma &amp; E-posta Tarayıcı</div>
           <h1 className="text-2xl sm:text-[32px] font-bold tracking-tight leading-tight">
             Hedef Kitle Bulucu
           </h1>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <a href={exportUrl} download="rotamail-firmalar.csv" className="btn-secondary">
+            <Download size={15} />
+            CSV İndir
+          </a>
           <button
             type="button"
             onClick={() => setShowCsvModal(true)}
             className="btn-secondary"
           >
             <Upload size={15} />
-            CSV / Liste Yapıştır
+            CSV İçe Aktar
           </button>
           <button
             type="button"
@@ -365,7 +453,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
             className="btn-secondary"
           >
             <Plus size={15} />
-            Manuel Firma Ekle
+            Manuel Ekle
           </button>
         </div>
       </div>
@@ -376,11 +464,13 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
           <div>
             <h2 className="text-lg font-bold flex items-center gap-2">
               <Globe size={18} className="text-accent" />
-              Yurt İçi &amp; Yurt Dışı Otomatik Firma Keşfi
+              Dünya Çapında Otomatik Firma &amp; İletişim Keşfi
             </h2>
             <p className="text-[13.5px] text-muted mt-0.5">
-              Seçtiğin tek bir ülkeyi veya toplu olarak tüm bölgeleri tarar; farklı dillerdeki
-              iletişim ve impressum sayfalarından kurumsal e-postaları çıkarıp MX kaydını doğrular.
+              <strong>Wikidata + OpenStreetMap (Bölgesel Liman/Sanayi Merkezleri) + Nominatim</strong>{' '}
+              üçlü motoruyla {allCountries.length || 95} ülkeden firmaları bulur; çok dilli iletişim
+              ve JSON-LD verilerinden kurumsal e-postaları ayıklayıp MX doğrulaması ve kalite skoru
+              çıkarır.
             </p>
           </div>
           <span className="font-mono text-[11px] px-2.5 py-1 rounded-full bg-surface-subtle border border-border text-ink self-start md:self-center shrink-0">
@@ -391,14 +481,14 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
         {/* Country Selector: Regional Bulk + Single Country Chips */}
         <div className="space-y-3 p-4 rounded-[8px] bg-surface-subtle border border-border">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div className="kicker">Hedef Ülkeler (Toplu Bölge veya Tek Tek Seçim)</div>
+            <div className="kicker">Hedef Ülkeler (Bölgesel Toplu veya Tek Tek Seçim)</div>
             <div className="flex items-center gap-2 text-[12px]">
               <button
                 type="button"
                 onClick={selectAllCountries}
                 className="text-accent font-medium hover:underline"
               >
-                Tümünü Seç ({allCountries.length})
+                Tüm Dünya ({allCountries.length})
               </button>
               <span className="text-border-strong">·</span>
               <button
@@ -447,12 +537,12 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                   type="text"
                   value={countrySearch}
                   onChange={(e) => setCountrySearch(e.target.value)}
-                  placeholder="Ülke ara (Almanya, DE, ABD...)"
-                  className="field-input pl-8 py-1 text-[12.5px]"
+                  placeholder="Ülke ara (Almanya, DE, Brezilya, ABD...)"
+                  className="field-input pl-9 py-1 text-[12.5px]"
                 />
               </div>
 
-              {!countrySearch && allCountries.length > 14 && (
+              {!countrySearch && allCountries.length > 16 && (
                 <button
                   type="button"
                   onClick={() => setShowAllCountries((v) => !v)}
@@ -465,7 +555,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
               )}
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex flex-wrap gap-1.5 max-h-44 overflow-y-auto pr-1">
               {visibleCountries.map((c) => {
                 const active = selectedCountries.includes(c.code);
                 return (
@@ -506,19 +596,19 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
           </div>
 
           <div className="md:col-span-4">
-            <label className="block kicker mb-1.5">Sektör / Anahtar Kelimeler</label>
+            <label className="block kicker mb-1.5">Sektör / İş Alanı Anahtar Kelimeleri</label>
             <input
               type="text"
               value={keywords}
               onChange={(e) => setKeywords(e.target.value)}
-              placeholder="lojistik, freight, spedition, nakliye"
+              placeholder="lojistik, freight, spedition, ihracat, makine..."
               className="field-input"
             />
           </div>
 
           <div className="md:col-span-3">
             <label className="block kicker mb-1.5">
-              Şehirler {selectedCountries.length > 1 ? '(Çoklu ülkede tüm ülke taranır)' : '(Opsiyonel)'}
+              Şehirler {selectedCountries.length > 1 ? '(Çoklu ülkede otomatik)' : '(Opsiyonel)'}
             </label>
             <input
               type="text"
@@ -527,7 +617,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
               disabled={selectedCountries.length > 1}
               placeholder={
                 selectedCountries.length > 1
-                  ? 'Seçili tüm ülkeler geneli'
+                  ? 'Ticaret & liman merkezleri taranır'
                   : 'Boş = tüm ülke (veya İstanbul, Hamburg)'
               }
               className="field-input disabled:opacity-60"
@@ -535,11 +625,11 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
           </div>
 
           <div className="md:col-span-2">
-            <label className="block kicker mb-1.5">Hedef Adet</label>
+            <label className="block kicker mb-1.5">Hedef Adet (5–250)</label>
             <input
               type="number"
               min={5}
-              max={100}
+              max={250}
               value={maxLeads}
               onChange={(e) => setMaxLeads(Number(e.target.value))}
               className="field-input font-mono tabular-nums"
@@ -554,48 +644,60 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
               {selectedCountries.length === 0
                 ? 'Yok'
                 : selectedCountries
-                    .slice(0, 8)
+                    .slice(0, 7)
                     .map((c) => countryNameMap.get(c) || c)
                     .join(', ') +
-                  (selectedCountries.length > 8 ? ` +${selectedCountries.length - 8} ülke` : '')}
+                  (selectedCountries.length > 7 ? ` +${selectedCountries.length - 7} ülke` : '')}
             </strong>
           </div>
-          <button
-            type="button"
-            disabled={discovering || selectedCountries.length === 0}
-            onClick={startDiscovery}
-            className="btn-primary min-w-[240px]"
-          >
-            {discovering ? (
-              <>
-                <Loader2 size={15} className="animate-spin" />
-                Ülkeler Taranıyor...
-              </>
-            ) : (
-              <>
-                <Compass size={15} />
-                Seçili Ülkeleri Tara ve Bul
-              </>
+
+          <div className="flex items-center gap-2">
+            {discovering && (
+              <button type="button" onClick={stopDiscovery} className="btn-secondary text-danger">
+                <Square size={13} />
+                Taramayı Durdur
+              </button>
             )}
-          </button>
+            <button
+              type="button"
+              disabled={discovering || selectedCountries.length === 0}
+              onClick={startDiscovery}
+              className="btn-primary min-w-[235px]"
+            >
+              {discovering ? (
+                <>
+                  <Loader2 size={15} className="animate-spin" />
+                  Küresel Tarama Sürüyor...
+                </>
+              ) : (
+                <>
+                  <Compass size={15} />
+                  Seçili Ülkeleri Tara ve Bul
+                </>
+              )}
+            </button>
+          </div>
         </div>
 
         {/* Live Discovery Console */}
         {progress && (
           <div className="rounded-[8px] border border-border bg-surface-subtle p-4 space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-[13.5px] font-semibold">
                 {progress.status === 'running' ? (
-                  <Loader2 size={15} className="animate-spin text-accent" />
+                  <Loader2 size={15} className="animate-spin text-accent shrink-0" />
                 ) : (
-                  <CheckCircle2 size={15} className="text-success" />
+                  <CheckCircle2 size={15} className="text-success shrink-0" />
                 )}
                 <span>{progress.stage}</span>
               </div>
-              <div className="flex items-center gap-4 font-mono text-[12px] tabular-nums">
-                <span>
-                  Aday: <strong>{progress.candidatesFound}</strong>
-                </span>
+              <div className="flex flex-wrap items-center gap-3 font-mono text-[11.5px] tabular-nums">
+                {progress.sources && (
+                  <span className="text-muted">
+                    WD:{progress.sources.wikidata} · OSM:{progress.sources.overpass} · NOM:
+                    {progress.sources.nominatim}
+                  </span>
+                )}
                 <span>
                   Site: <strong>{progress.sitesScanned}</strong>
                 </span>
@@ -609,7 +711,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
             </div>
 
             {progress.recentLogs.length > 0 && (
-              <div className="max-h-36 overflow-y-auto rounded-[6px] bg-bg border border-border p-2.5 font-mono text-[11.5px] space-y-1">
+              <div className="max-h-40 overflow-y-auto rounded-[6px] bg-bg border border-border p-2.5 font-mono text-[11.5px] space-y-1">
                 {progress.recentLogs.map((l, idx) => (
                   <div key={idx} className="flex gap-2">
                     <span className="text-muted shrink-0">{l.time}</span>
@@ -624,61 +726,119 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
 
       {/* Leads List */}
       <div className="ledger-card overflow-hidden">
-        <div className="p-5 border-b border-border flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div>
-            <div className="kicker mb-0.5">Alıcı Havuzu ({leads.length} kayıt)</div>
-            <h2 className="text-lg font-bold">Bulunan Firmalar ve Gönderim Kuyruğu</h2>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
-              <Search
-                size={14}
-                className="absolute left-3 top-1/2 -translate-y-1/2 text-muted pointer-events-none"
-              />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Firma, e-posta, şehir..."
-                className="field-input pl-9 w-48 sm:w-52 py-1.5 text-[13px]"
-              />
+        <div className="p-5 border-b border-border space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div>
+              <div className="kicker mb-0.5">Alıcı Havuzu ({leads.length} kayıt)</div>
+              <h2 className="text-lg font-bold">Bulunan Firmalar ve Gönderim Kuyruğu</h2>
             </div>
 
-            <select
-              value={countryFilter}
-              onChange={(e) => setCountryFilter(e.target.value)}
-              className="field-input w-auto py-1.5 text-[12.5px] font-mono"
-            >
-              <option value="all">Tüm Ülkeler</option>
-              {Array.from(new Set([...discoveredCountryCodes, ...selectedCountries])).map((code) => (
-                <option key={code} value={code}>
-                  {code} · {countryNameMap.get(code) || code}
-                </option>
-              ))}
-            </select>
-
-            <div className="flex items-center rounded-[7px] border border-border p-0.5 bg-surface-subtle text-[12px] overflow-x-auto">
-              {[
-                ['all', 'Tümü'],
-                ['pending', 'Sırada'],
-                ['scheduled', 'Tarihli'],
-                ['sent', 'Gönderildi'],
-                ['failed', 'Hata'],
-              ].map(([val, lbl]) => (
+            <div className="flex flex-wrap items-center gap-2">
+              {failedCount > 0 && (
                 <button
-                  key={val}
                   type="button"
-                  onClick={() => setStatusFilter(val)}
-                  className={`px-2.5 py-1 rounded-[5px] font-medium transition-colors ${
-                    statusFilter === val ? 'bg-surface text-ink' : 'text-muted hover:text-ink'
-                  }`}
+                  onClick={handleRetryFailed}
+                  className="btn-secondary py-1.5 text-[12.5px] text-accent border-accent/40"
                 >
-                  {lbl}
+                  <RotateCcw size={13} />
+                  Hatalıları Tekrar Dene ({failedCount})
                 </button>
-              ))}
+              )}
+
+              <div className="relative">
+                <Search
+                  size={14}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-muted pointer-events-none"
+                />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Firma, e-posta, şehir..."
+                  className="field-input pl-9 w-48 sm:w-52 py-1.5 text-[13px]"
+                />
+              </div>
+
+              <select
+                value={countryFilter}
+                onChange={(e) => setCountryFilter(e.target.value)}
+                className="field-input w-auto py-1.5 text-[12.5px] font-mono"
+              >
+                <option value="all">Tüm Ülkeler</option>
+                {Array.from(new Set([...discoveredCountryCodes, ...selectedCountries])).map(
+                  (code) => (
+                    <option key={code} value={code}>
+                      {code} · {countryNameMap.get(code) || code}
+                    </option>
+                  )
+                )}
+              </select>
+
+              <div className="flex items-center rounded-[7px] border border-border p-0.5 bg-surface-subtle text-[12px] overflow-x-auto">
+                {[
+                  ['all', 'Tümü'],
+                  ['pending', 'Sırada'],
+                  ['scheduled', 'Tarihli'],
+                  ['sent', 'Gönderildi'],
+                  ['failed', 'Hata'],
+                ].map(([val, lbl]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => setStatusFilter(val)}
+                    className={`px-2.5 py-1 rounded-[5px] font-medium transition-colors ${
+                      statusFilter === val ? 'bg-surface text-ink' : 'text-muted hover:text-ink'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
+
+          {/* Bulk Action Bar when rows are selected */}
+          {selectedIds.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-[7px] bg-accent-soft border border-accent/30 text-[12.5px]">
+              <span className="font-semibold text-accent">
+                {selectedIds.length} firma seçildi
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setScheduleLead(null);
+                    setScheduleDateInput('');
+                    setBulkScheduleOpen(true);
+                  }}
+                  className="px-2.5 py-1 rounded-[6px] bg-surface border border-border text-ink hover:border-accent inline-flex items-center gap-1"
+                >
+                  <CalendarPlus size={13} /> Toplu Tarih Planla
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleBulkAction('reset_pending')}
+                  className="px-2.5 py-1 rounded-[6px] bg-surface border border-border text-ink hover:border-accent"
+                >
+                  Kuyruğa Al
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleBulkAction('unsubscribe')}
+                  className="px-2.5 py-1 rounded-[6px] bg-surface border border-border text-warning"
+                >
+                  Kara Listeye Al
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleBulkAction('delete')}
+                  className="px-2.5 py-1 rounded-[6px] bg-surface border border-border text-danger"
+                >
+                  Sil
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {leads.length === 0 ? (
@@ -698,12 +858,20 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                 return (
                   <div key={lead.id} className="p-4 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="font-semibold text-[14px] text-ink truncate">
-                          {lead.company_name}
-                        </div>
-                        <div className="font-mono text-[12px] text-muted truncate mt-0.5">
-                          {lead.email}
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.includes(lead.id)}
+                          onChange={() => toggleRowSelect(lead.id)}
+                          className="mt-1 accent-[var(--accent)]"
+                        />
+                        <div className="min-w-0">
+                          <div className="font-semibold text-[14px] text-ink truncate">
+                            {lead.company_name}
+                          </div>
+                          <div className="font-mono text-[12px] text-muted truncate mt-0.5">
+                            {lead.email}
+                          </div>
                         </div>
                       </div>
                       <span
@@ -713,13 +881,18 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                       </span>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-muted">
+                    <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-muted pl-6">
                       <span className="font-mono px-1.5 py-0.5 rounded bg-surface-subtle text-ink">
                         {lead.country || 'TR'}
                       </span>
                       {lead.city && <span>{lead.city}</span>}
-                      {lead.mx_verified === 1 && (
-                        <span className="font-mono text-success">MX ✓</span>
+                      {lead.quality_score ? (
+                        <span className="font-mono text-success">Skor {lead.quality_score}</span>
+                      ) : null}
+                      {lead.phone && (
+                        <span className="font-mono inline-flex items-center gap-1">
+                          <Phone size={10} /> {lead.phone}
+                        </span>
                       )}
                       {lead.scheduled_for && lead.status !== 'sent' && (
                         <span className="font-mono text-accent">
@@ -728,7 +901,7 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                       )}
                     </div>
 
-                    <div className="flex items-center gap-1.5 pt-1">
+                    <div className="flex items-center gap-1.5 pt-1 pl-6">
                       {lead.status !== 'sent' && lead.status !== 'unsubscribed' && (
                         <>
                           <button
@@ -747,12 +920,9 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                           <button
                             type="button"
                             onClick={() => {
+                              setBulkScheduleOpen(false);
                               setScheduleLead(lead);
-                              setScheduleDateInput(
-                                lead.scheduled_for
-                                  ? new Date(lead.scheduled_for).toISOString().slice(0, 16)
-                                  : ''
-                              );
+                              setScheduleDateInput(toLocalDateTimeInput(lead.scheduled_for));
                             }}
                             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[6px] border border-border text-[12px]"
                           >
@@ -787,11 +957,19 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-border bg-surface-subtle text-[11px] font-mono uppercase tracking-[0.07em] text-muted">
-                    <th className="py-2.5 px-3.5">Firma</th>
-                    <th className="py-2.5 px-3.5">E-posta &amp; Doğrulama</th>
-                    <th className="py-2.5 px-3.5">Ülke / Şehir</th>
-                    <th className="py-2.5 px-3.5">Durum / Planlı Tarih</th>
-                    <th className="py-2.5 px-3.5 text-right">İşlemler</th>
+                    <th className="py-2.5 px-3 w-8">
+                      <input
+                        type="checkbox"
+                        checked={leads.length > 0 && selectedIds.length === leads.length}
+                        onChange={toggleSelectAll}
+                        className="accent-[var(--accent)]"
+                      />
+                    </th>
+                    <th className="py-2.5 px-3">Firma &amp; Kaynak</th>
+                    <th className="py-2.5 px-3">E-posta &amp; Skor</th>
+                    <th className="py-2.5 px-3">Ülke / Şehir</th>
+                    <th className="py-2.5 px-3">Durum / Plan</th>
+                    <th className="py-2.5 px-3 text-right">İşlemler</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border text-[13.5px]">
@@ -799,41 +977,60 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                     const meta = LEAD_STATUS_META[lead.status] || LEAD_STATUS_META.pending;
                     return (
                       <tr key={lead.id} className="hover:bg-surface-subtle/60 transition-colors">
-                        <td className="py-3 px-3.5">
+                        <td className="py-3 px-3">
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.includes(lead.id)}
+                            onChange={() => toggleRowSelect(lead.id)}
+                            className="accent-[var(--accent)]"
+                          />
+                        </td>
+
+                        <td className="py-3 px-3">
                           <div className="font-semibold text-ink">{lead.company_name}</div>
-                          <div className="flex items-center gap-2 text-[12px] text-muted mt-0.5">
+                          <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted mt-0.5">
                             {lead.website && (
                               <a
                                 href={lead.website}
                                 target="_blank"
                                 rel="noreferrer"
-                                className="inline-flex items-center gap-1 hover:text-accent truncate max-w-[180px]"
+                                className="inline-flex items-center gap-1 hover:text-accent truncate max-w-[175px]"
                               >
                                 {lead.website.replace(/^https?:\/\/(www\.)?/i, '')}
                                 <ExternalLink size={11} />
                               </a>
                             )}
-                            <span className="font-mono text-[10px] uppercase px-1.5 py-0.2 rounded bg-surface-subtle">
+                            {lead.phone && (
+                              <span className="font-mono text-[11px] inline-flex items-center gap-1">
+                                <Phone size={10} /> {lead.phone}
+                              </span>
+                            )}
+                            <span className="font-mono text-[10px] uppercase px-1.5 rounded bg-surface-subtle">
                               {lead.source}
                             </span>
                           </div>
                         </td>
 
-                        <td className="py-3 px-3.5">
+                        <td className="py-3 px-3">
                           <div className="font-mono text-[12.5px] text-ink">{lead.email}</div>
-                          {lead.mx_verified === 1 && (
-                            <span className="font-mono text-[10.5px] text-success">MX Doğrulandı</span>
-                          )}
+                          <div className="flex items-center gap-2 mt-0.5 font-mono text-[10.5px]">
+                            {lead.mx_verified === 1 && (
+                              <span className="text-success">MX ✓</span>
+                            )}
+                            {lead.quality_score ? (
+                              <span className="text-muted">Skor {lead.quality_score}/100</span>
+                            ) : null}
+                          </div>
                         </td>
 
-                        <td className="py-3 px-3.5 text-[13px] whitespace-nowrap">
+                        <td className="py-3 px-3 text-[13px] whitespace-nowrap">
                           <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-surface-subtle text-ink mr-1.5">
                             {lead.country || 'TR'}
                           </span>
                           <span className="text-muted">{lead.city || '—'}</span>
                         </td>
 
-                        <td className="py-3 px-3.5 whitespace-nowrap">
+                        <td className="py-3 px-3 whitespace-nowrap">
                           <span
                             className={`inline-flex items-center px-2 py-0.5 rounded-full font-mono text-[11px] font-medium ${meta.cls}`}
                           >
@@ -849,21 +1046,26 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
                               {formatDateTimeTR(lead.sent_at)}
                             </div>
                           )}
+                          {lead.error_message && lead.status === 'failed' && (
+                            <div
+                              className="text-[11px] text-danger mt-1 max-w-[180px] truncate"
+                              title={lead.error_message}
+                            >
+                              {lead.error_message}
+                            </div>
+                          )}
                         </td>
 
-                        <td className="py-3 px-3.5 text-right whitespace-nowrap">
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
                             {lead.status !== 'sent' && lead.status !== 'unsubscribed' && (
                               <>
                                 <button
                                   type="button"
                                   onClick={() => {
+                                    setBulkScheduleOpen(false);
                                     setScheduleLead(lead);
-                                    setScheduleDateInput(
-                                      lead.scheduled_for
-                                        ? new Date(lead.scheduled_for).toISOString().slice(0, 16)
-                                        : ''
-                                    );
+                                    setScheduleDateInput(toLocalDateTimeInput(lead.scheduled_for));
                                   }}
                                   title="Bu firmaya özel gönderim tarihi belirle"
                                   className="p-1.5 rounded-[6px] border border-border hover:border-accent hover:text-accent transition-colors"
@@ -1039,15 +1241,15 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
               </button>
             </div>
             <p className="text-[13px] text-muted">
-              Her satıra <code className="font-mono">Firma Adı; eposta@domain.com; Şehir</code>{' '}
-              biçiminde yapıştırabilirsin. Mükerrer adresler otomatik atlanır.
+              Her satıra <code className="font-mono">Firma Adı; eposta@domain.com; Şehir; DE</code>{' '}
+              biçiminde yapıştırabilirsin. Kara listedeki ve mükerrer adresler otomatik atlanır.
             </p>
             <textarea
               required
               rows={7}
               value={csvText}
               onChange={(e) => setCsvText(e.target.value)}
-              placeholder={`Firma Adi; info@firma.com; Hamburg`}
+              placeholder={`Firma Adi; info@firma.de; Hamburg; DE`}
               className="field-input font-mono text-[12.5px]"
             />
             <div className="flex justify-end gap-2">
@@ -1066,11 +1268,14 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
         </div>
       )}
 
-      {/* Individual Lead Schedule Modal */}
-      {scheduleLead && (
+      {/* Individual or Bulk Schedule Modal */}
+      {(scheduleLead || bulkScheduleOpen) && (
         <div
           className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4"
-          onClick={() => setScheduleLead(null)}
+          onClick={() => {
+            setScheduleLead(null);
+            setBulkScheduleOpen(false);
+          }}
         >
           <form
             onSubmit={handleSaveLeadSchedule}
@@ -1079,25 +1284,36 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
           >
             <div className="flex items-center justify-between">
               <div>
-                <div className="kicker">Özel Tarih Planlaması</div>
-                <h3 className="text-lg font-bold">{scheduleLead.company_name}</h3>
+                <div className="kicker">
+                  {bulkScheduleOpen ? 'Toplu Tarih Planlaması' : 'Özel Tarih Planlaması'}
+                </div>
+                <h3 className="text-lg font-bold">
+                  {bulkScheduleOpen
+                    ? `Seçili ${selectedIds.length} Firma`
+                    : scheduleLead?.company_name}
+                </h3>
               </div>
               <button
                 type="button"
-                onClick={() => setScheduleLead(null)}
+                onClick={() => {
+                  setScheduleLead(null);
+                  setBulkScheduleOpen(false);
+                }}
                 className="p-1 text-muted hover:text-ink"
               >
                 <X size={18} />
               </button>
             </div>
             <p className="text-[13px] text-muted">
-              Bu firmaya e-postanın tam olarak hangi gün ve saatte gönderileceğini belirle. Boş
-              bırakırsan normal otomatik kuyruğa döner.
+              {bulkScheduleOpen
+                ? 'Seçtiğin tüm firmalara e-postanın gönderileceği başlangıç tarih ve saatini belirle.'
+                : 'Bu firmaya e-postanın tam olarak hangi gün ve saatte gönderileceğini belirle. Boş bırakırsan normal kuyruğa döner.'}
             </p>
             <div>
               <label className="block kicker mb-1">Gönderim Tarihi ve Saati</label>
               <input
                 type="datetime-local"
+                required={bulkScheduleOpen}
                 value={scheduleDateInput}
                 onChange={(e) => setScheduleDateInput(e.target.value)}
                 className="field-input font-mono"
@@ -1106,7 +1322,10 @@ export function LeadsPage({ campaigns, onGlobalRefresh, onToast }: LeadsPageProp
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setScheduleLead(null)}
+                onClick={() => {
+                  setScheduleLead(null);
+                  setBulkScheduleOpen(false);
+                }}
                 className="btn-secondary"
               >
                 İptal

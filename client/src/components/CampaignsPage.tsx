@@ -20,6 +20,7 @@ interface CampaignsPageProps {
 
 const VARIABLES = [
   { token: '{{firma_adi}}', label: 'Firma Adı' },
+  { token: '{{ulke}}', label: 'Ülke' },
   { token: '{{sehir}}', label: 'Şehir' },
   { token: '{{sektor}}', label: 'Sektör' },
   { token: '{{gonderen_adi}}', label: 'Senin Firman' },
@@ -32,6 +33,7 @@ function previewRender(
 ) {
   const vars: Record<string, string> = {
     firma_adi: '[Alıcı Firma Adı]',
+    ulke: '[Ülke]',
     sehir: (camp.cities || '').split(',')[0]?.trim() || '[Şehir]',
     sektor: camp.sector || '[Sektör]',
     gonderen_adi: camp.company_name || '[Senin Firman]',

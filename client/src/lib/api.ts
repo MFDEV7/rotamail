@@ -118,6 +118,7 @@ export interface Lead {
   sector: string;
   source: string;
   mx_verified: number;
+  quality_score?: number;
   status: 'pending' | 'scheduled' | 'sent' | 'failed' | 'unsubscribed' | 'skipped';
   scheduled_for: string | null;
   sent_at: string | null;
@@ -219,13 +220,14 @@ export interface DashboardData {
 export interface DiscoveryProgress {
   runId: number;
   campaignId: number;
-  status: 'running' | 'completed' | 'failed';
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
   stage: string;
   candidatesFound: number;
   sitesScanned: number;
   leadsAdded: number;
   duplicatesSkipped: number;
   invalidSkipped: number;
+  sources?: { wikidata: number; overpass: number; nominatim: number };
   recentLogs: Array<{ time: string; message: string }>;
   startedAt: string;
   finishedAt: string | null;
@@ -350,6 +352,20 @@ export const api = {
     ),
   unsubscribeLead: (id: number) =>
     request<{ ok: boolean }>(`/api/leads/${id}/unsubscribe`, { method: 'POST' }),
+  retryFailedLeads: (campaignId?: number) =>
+    request<{ ok: boolean; count: number }>('/api/leads/retry-failed', {
+      method: 'POST',
+      body: JSON.stringify({ campaignId }),
+    }),
+  bulkLeadAction: (body: {
+    ids: number[];
+    action: 'delete' | 'schedule' | 'unsubscribe' | 'reset_pending';
+    scheduled_for?: string;
+  }) =>
+    request<{ ok: boolean; affected: number }>('/api/leads/bulk-action', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 
   // Discovery
   getDiscoveryCountries: () =>
@@ -365,6 +381,10 @@ export const api = {
       '/api/discovery/start',
       { method: 'POST', body: JSON.stringify(body) }
     ),
+  cancelDiscovery: (campaignId: number) =>
+    request<{ ok: boolean; cancelled: boolean }>(`/api/discovery/cancel/${campaignId}`, {
+      method: 'POST',
+    }),
   getDiscoveryStatus: (campaignId: number) =>
     request<{ state: DiscoveryProgress | null }>(`/api/discovery/status/${campaignId}`),
 
@@ -441,4 +461,12 @@ export function formatDateTimeTR(iso: string | null | undefined) {
 
 export function formatNumberTR(n: number | undefined | null) {
   return Number(n || 0).toLocaleString('tr-TR');
+}
+
+export function toLocalDateTimeInput(iso: string | null | undefined) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }

@@ -12,6 +12,7 @@ import {
   type Campaign,
   type ScheduledSlot,
   formatDateTimeTR,
+  toLocalDateTimeInput,
 } from '@/lib/api';
 
 interface SchedulePageProps {
@@ -88,8 +89,8 @@ export function SchedulePage({ campaigns, onRefresh, onToast }: SchedulePageProp
         daily_limit: camp.daily_limit,
         send_window_start: camp.send_window_start || '09:00',
         send_window_end: camp.send_window_end || '18:00',
-        start_date: camp.start_date ? new Date(camp.start_date).toISOString().slice(0, 16) : '',
-        end_date: camp.end_date ? new Date(camp.end_date).toISOString().slice(0, 16) : '',
+        start_date: toLocalDateTimeInput(camp.start_date),
+        end_date: toLocalDateTimeInput(camp.end_date),
       });
     }
   }, [selectedCampaignId, campaigns]);

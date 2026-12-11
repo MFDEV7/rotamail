@@ -1,5 +1,6 @@
 import nodemailer from 'nodemailer';
 import { dbGet, dbRun, getSettings, hasEverBeenSent, isEmailSuppressed } from './db.mjs';
+import { COUNTRY_BY_CODE } from './globalCatalog.mjs';
 
 export const SMTP_PRESETS = {
   gmail: {
@@ -30,9 +31,11 @@ export const SMTP_PRESETS = {
 
 export function renderTemplate(template, vars) {
   let out = String(template || '');
+  const countryMeta = vars.country ? COUNTRY_BY_CODE.get(String(vars.country).toUpperCase()) : null;
   const replacements = {
     firma_adi: vars.company_name || 'Değerli İş Ortağımız',
     sehir: vars.city || 'bölgeniz',
+    ulke: countryMeta?.name || vars.country || '',
     sektor: vars.sector || 'sektörünüz',
     gonderen_adi: vars.sender_name || 'Ekibimiz',
     website: vars.website || '',
@@ -85,14 +88,18 @@ function buildEmailBodies(bodyText, settings) {
 }
 
 function createTransporter(cfg) {
+  const host = String(cfg.smtp_host || '').trim();
+  const user = String(cfg.smtp_user || '').trim();
+  let pass = String(cfg.smtp_pass || '').trim();
+  // Gmail App Passwords are often pasted with spaces ("xxxx xxxx xxxx xxxx")
+  if (cfg.smtp_provider === 'gmail' || host.includes('gmail.com')) {
+    pass = pass.replace(/\s+/g, '');
+  }
   return nodemailer.createTransport({
-    host: cfg.smtp_host,
+    host,
     port: Number(cfg.smtp_port) || 587,
     secure: Boolean(cfg.smtp_secure),
-    auth: {
-      user: cfg.smtp_user,
-      pass: cfg.smtp_pass,
-    },
+    auth: { user, pass },
     connectionTimeout: 12000,
     greetingTimeout: 10000,
   });
@@ -200,6 +207,7 @@ export async function dispatchEmailToLead({ campaign, lead }) {
   const vars = {
     company_name: lead.company_name,
     city: lead.city || (campaign.cities || '').split(',')[0]?.trim() || '',
+    country: lead.country || 'TR',
     sector: lead.sector || campaign.sector,
     sender_name: campaign.company_name || settings.from_name || settings.smtp_user,
     website: lead.website || '',

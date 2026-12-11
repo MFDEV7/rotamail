@@ -15,6 +15,7 @@ import {
   dbRun,
   getPublicSettings,
   initDatabase,
+  isEmailSuppressed,
   logSecurityEvent,
   saveSettings,
 } from './db.mjs';
@@ -22,6 +23,7 @@ import {
   COUNTRIES,
   COUNTRY_GROUPS,
   activeDiscoveryState,
+  cancelLeadDiscovery,
   isValidBusinessEmail,
   normalizeCountryCodes,
   runLeadDiscovery,
@@ -33,7 +35,12 @@ import {
   sendTestEmail,
   verifySmtpConnection,
 } from './mailer.mjs';
-import { runSchedulerTick, schedulerState, startScheduler } from './scheduler.mjs';
+import {
+  resetSchedulerFailureBreaker,
+  runSchedulerTick,
+  schedulerState,
+  startScheduler,
+} from './scheduler.mjs';
 import {
   executeKeepAlivePing,
   getKeepAliveOverview,
@@ -563,7 +570,7 @@ app.get('/api/dashboard', async (_req, res) => {
     (
       await dbGet(
         `SELECT COUNT(*) AS count FROM dispatch_logs
-         WHERE strftime('%Y-%m', sent_at, 'localtime') = strftime('%Y-%m', 'now', 'localtime')
+         WHERE strftime('%Y-%m', sent_at, '+3 hours') = strftime('%Y-%m', 'now', '+3 hours')
            AND status = 'sent'`
       )
     )?.count || 0
@@ -573,7 +580,7 @@ app.get('/api/dashboard', async (_req, res) => {
     (
       await dbGet(
         `SELECT COUNT(*) AS count FROM dispatch_logs
-         WHERE strftime('%Y-%m', sent_at, 'localtime') = strftime('%Y-%m', 'now', 'localtime', '-1 month')
+         WHERE strftime('%Y-%m', sent_at, '+3 hours') = strftime('%Y-%m', 'now', '+3 hours', '-1 month')
            AND status = 'sent'`
       )
     )?.count || 0
@@ -583,7 +590,7 @@ app.get('/api/dashboard', async (_req, res) => {
     (
       await dbGet(
         `SELECT COUNT(*) AS count FROM dispatch_logs
-         WHERE date(sent_at, 'localtime') = date('now', 'localtime')
+         WHERE date(sent_at, '+3 hours') = date('now', '+3 hours')
            AND status = 'sent'`
       )
     )?.count || 0
@@ -610,28 +617,31 @@ app.get('/api/dashboard', async (_req, res) => {
   );
 
   const rawDaily = await dbAll(
-    `SELECT date(sent_at, 'localtime') AS day,
+    `SELECT date(sent_at, '+3 hours') AS day,
             SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS live_sent,
             SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
      FROM dispatch_logs
-     WHERE date(sent_at, 'localtime') >= date('now', 'localtime', '-13 days')
+     WHERE date(sent_at, '+3 hours') >= date('now', '+3 hours', '-13 days')
      GROUP BY day
      ORDER BY day ASC`
   );
 
   const dailyMap = new Map(rawDaily.map((r) => [r.day, r]));
   const dailySeries = [];
+  const istanbulNowMs = Date.now() + 3 * 3600 * 1000;
   for (let i = 13; i >= 0; i--) {
-    const d = new Date();
-    d.setDate(d.getDate() - i);
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
-    const dd = String(d.getDate()).padStart(2, '0');
+    const d = new Date(istanbulNowMs - i * 86400 * 1000);
+    const yyyy = d.getUTCFullYear();
+    const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(d.getUTCDate()).padStart(2, '0');
     const key = `${yyyy}-${mm}-${dd}`;
     const entry = dailyMap.get(key);
     dailySeries.push({
       date: key,
-      label: d.toLocaleDateString('tr-TR', { day: '2-digit', month: 'short' }),
+      label: new Date(`${key}T12:00:00Z`).toLocaleDateString('tr-TR', {
+        day: '2-digit',
+        month: 'short',
+      }),
       sent: Number(entry?.live_sent || 0),
       failed: Number(entry?.failed || 0),
     });
@@ -639,7 +649,7 @@ app.get('/api/dashboard', async (_req, res) => {
 
   const monthlySeries = (
     await dbAll(
-      `SELECT strftime('%Y-%m', sent_at, 'localtime') AS month,
+      `SELECT strftime('%Y-%m', sent_at, '+3 hours') AS month,
               SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sent,
               SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
        FROM dispatch_logs
@@ -833,7 +843,11 @@ app.post('/api/campaigns/:id/toggle', async (req, res) => {
 });
 
 app.delete('/api/campaigns/:id', async (req, res) => {
-  await dbRun('DELETE FROM campaigns WHERE id = ?', Number(req.params.id));
+  const id = Number(req.params.id);
+  await dbRun('DELETE FROM leads WHERE campaign_id = ?', id);
+  await dbRun('DELETE FROM scheduled_slots WHERE campaign_id = ?', id);
+  await dbRun('DELETE FROM discovery_runs WHERE campaign_id = ?', id);
+  await dbRun('DELETE FROM campaigns WHERE id = ?', id);
   res.json({ ok: true });
 });
 
@@ -857,7 +871,7 @@ app.post('/api/discovery/start', discoveryLimiter, (req, res) => {
     keywords,
     cities,
     countries: countries ? normalizeCountryCodes(countries) : undefined,
-    maxLeads: Math.min(100, Math.max(5, Number(maxLeads) || 30)),
+    maxLeads: Math.min(250, Math.max(5, Number(maxLeads) || 40)),
   }).catch(() => {});
 
   setTimeout(() => {
@@ -866,6 +880,12 @@ app.post('/api/discovery/start', discoveryLimiter, (req, res) => {
       state: activeDiscoveryState.get(cid) || { status: 'running', campaignId: cid },
     });
   }, 150);
+});
+
+app.post('/api/discovery/cancel/:campaignId', (req, res) => {
+  const cid = Number(req.params.campaignId);
+  const cancelled = cancelLeadDiscovery(cid);
+  res.json({ ok: true, cancelled });
 });
 
 app.get('/api/discovery/status/:campaignId', (req, res) => {
@@ -992,19 +1012,26 @@ app.post('/api/leads/import-csv', async (req, res) => {
       continue;
     }
     const email = emailPart.toLowerCase();
+    if (await isEmailSuppressed(email)) {
+      skipped++;
+      continue;
+    }
     const otherParts = parts.filter((p) => p !== emailPart);
     const company = otherParts[0] || email.split('@')[1].split('.')[0];
     const city = otherParts[1] || '';
-    const website = otherParts[2] || '';
+    const countryCandidate = (otherParts[2] || '').toUpperCase();
+    const country = /^[A-Z]{2}$/.test(countryCandidate) ? countryCandidate : 'TR';
+    const website = otherParts[3] || (otherParts[2] && !/^[A-Z]{2}$/.test(countryCandidate) ? otherParts[2] : '');
 
     const r = await dbRun(
       `INSERT OR IGNORE INTO leads (
-        campaign_id, company_name, email, city, website, source, mx_verified, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, 'csv', 0, 'pending', ?)`,
+        campaign_id, company_name, email, city, country, website, source, mx_verified, quality_score, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'csv', 0, 50, 'pending', ?)`,
       cid,
       company,
       email,
       city,
+      country,
       website,
       now
     );
@@ -1013,6 +1040,122 @@ app.post('/api/leads/import-csv', async (req, res) => {
   }
 
   res.json({ ok: true, added, skipped });
+});
+
+app.get('/api/leads/export.csv', async (req, res) => {
+  const { campaignId, country, status } = req.query;
+  const clauses = [];
+  const params = [];
+  if (campaignId && campaignId !== 'all') {
+    clauses.push('l.campaign_id = ?');
+    params.push(Number(campaignId));
+  }
+  if (country && country !== 'all') {
+    clauses.push('UPPER(l.country) = ?');
+    params.push(String(country).toUpperCase());
+  }
+  if (status && status !== 'all') {
+    clauses.push('l.status = ?');
+    params.push(String(status));
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  const rows = await dbAll(
+    `SELECT l.*, c.name AS campaign_name
+     FROM leads l JOIN campaigns c ON c.id = l.campaign_id
+     ${where}
+     ORDER BY l.quality_score DESC, l.id DESC`,
+    ...params
+  );
+
+  const header = 'Firma;E-posta;Telefon;Website;Ulke;Sehir;Sektor;Kaynak;Skor;Durum;Tarih\n';
+  const body = rows
+    .map((r) =>
+      [
+        r.company_name,
+        r.email,
+        r.phone || '',
+        r.website || '',
+        r.country || 'TR',
+        r.city || '',
+        r.sector || '',
+        r.source || '',
+        r.quality_score || 0,
+        r.status,
+        new Date(r.created_at).toLocaleString('tr-TR'),
+      ]
+        .map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`)
+        .join(';')
+    )
+    .join('\n');
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="rotamail-firmalar.csv"');
+  res.send('\uFEFF' + header + body);
+});
+
+app.post('/api/leads/retry-failed', async (req, res) => {
+  const cid = req.body?.campaignId ? Number(req.body.campaignId) : null;
+  let result;
+  if (cid) {
+    result = await dbRun(
+      `UPDATE leads SET status = 'pending', error_message = NULL WHERE campaign_id = ? AND status = 'failed'`,
+      cid
+    );
+  } else {
+    result = await dbRun(
+      `UPDATE leads SET status = 'pending', error_message = NULL WHERE status = 'failed'`
+    );
+  }
+  resetSchedulerFailureBreaker();
+  res.json({ ok: true, count: result.changes });
+});
+
+app.post('/api/leads/bulk-action', async (req, res) => {
+  const { ids, action, scheduled_for } = req.body || {};
+  const validIds = Array.isArray(ids)
+    ? ids.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0)
+    : [];
+  if (validIds.length === 0) {
+    return res.status(400).json({ error: 'En az bir firma seçin.' });
+  }
+
+  let affected = 0;
+  for (const id of validIds.slice(0, 300)) {
+    if (action === 'delete') {
+      const r = await dbRun('DELETE FROM leads WHERE id = ?', id);
+      affected += r.changes;
+    } else if (action === 'schedule' && scheduled_for) {
+      const iso = new Date(scheduled_for).toISOString();
+      const r = await dbRun(
+        `UPDATE leads SET scheduled_for = ?, status = 'scheduled' WHERE id = ? AND status != 'sent'`,
+        iso,
+        id
+      );
+      affected += r.changes;
+    } else if (action === 'reset_pending') {
+      const r = await dbRun(
+        `UPDATE leads SET status = 'pending', scheduled_for = NULL, error_message = NULL WHERE id = ? AND status != 'sent'`,
+        id
+      );
+      affected += r.changes;
+    } else if (action === 'unsubscribe') {
+      const lead = await dbGet('SELECT email FROM leads WHERE id = ?', id);
+      if (lead) {
+        await dbRun(
+          `INSERT OR IGNORE INTO suppression_list (email, reason, created_at) VALUES (?, ?, ?)`,
+          lead.email.toLowerCase(),
+          'Toplu kara listeye eklendi',
+          new Date().toISOString()
+        );
+        const r = await dbRun(
+          `UPDATE leads SET status = 'unsubscribed' WHERE LOWER(email) = ?`,
+          lead.email.toLowerCase()
+        );
+        affected += r.changes;
+      }
+    }
+  }
+  res.json({ ok: true, affected });
 });
 
 app.put('/api/leads/:id', async (req, res) => {
@@ -1161,7 +1304,7 @@ app.get('/api/logs', async (req, res) => {
 
 app.get('/api/logs/export.csv', async (_req, res) => {
   const rows = await dbAll('SELECT * FROM dispatch_logs ORDER BY id DESC');
-  const header = 'ID;Tarih;Kampanya;Firma;E-posta;Konu;Durum;Mod;Hata\n';
+  const header = 'ID;Tarih;Kampanya;Firma;E-posta;Konu;Durum;Hata\n';
   const body = rows
     .map((r) =>
       [
@@ -1172,7 +1315,6 @@ app.get('/api/logs/export.csv', async (_req, res) => {
         r.recipient_email,
         r.subject,
         r.status,
-        r.mode,
         r.error_message || '',
       ]
         .map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`)
@@ -1196,6 +1338,13 @@ app.get('/api/settings', async (_req, res) => {
 app.put('/api/settings', async (req, res) => {
   const updated = await saveSettings(req.body || {});
   if (
+    'smtp_host' in (req.body || {}) ||
+    'smtp_user' in (req.body || {}) ||
+    'smtp_pass' in (req.body || {})
+  ) {
+    resetSchedulerFailureBreaker();
+  }
+  if (
     'keepalive_enabled' in (req.body || {}) ||
     'keepalive_url' in (req.body || {}) ||
     'keepalive_interval_minutes' in (req.body || {})
@@ -1208,6 +1357,7 @@ app.put('/api/settings', async (req, res) => {
 app.post('/api/settings/test-smtp', async (req, res) => {
   try {
     const result = await verifySmtpConnection(req.body || null);
+    resetSchedulerFailureBreaker();
     res.json(result);
   } catch (err) {
     res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });

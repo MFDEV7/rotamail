@@ -4,12 +4,14 @@ import { activeDiscoveryState, runLeadDiscovery } from './leadFinder.mjs';
 
 let timerHandle = null;
 let tickInFlight = false;
+let consecutiveSmtpFailures = 0;
 
 export const schedulerState = {
   started: false,
   lastTickAt: null,
   lastAction: 'Beklemede',
   lastSentAt: null,
+  consecutiveFailures: 0,
 };
 
 function parseHHMM(hhmm, fallbackMinutes) {
@@ -18,8 +20,20 @@ function parseHHMM(hhmm, fallbackMinutes) {
   return Number(match[1]) * 60 + Number(match[2]);
 }
 
+function getIstanbulNowMinutes(now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Istanbul',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+  const h = Number(parts.find((p) => p.type === 'hour')?.value || 0);
+  const m = Number(parts.find((p) => p.type === 'minute')?.value || 0);
+  return h * 60 + m;
+}
+
 function isWithinSendWindow(startStr, endStr, now = new Date()) {
-  const currentMins = now.getHours() * 60 + now.getMinutes();
+  const currentMins = getIstanbulNowMinutes(now);
   const startMins = parseHHMM(startStr, 9 * 60);
   const endMins = parseHHMM(endStr, 18 * 60);
   if (startMins <= endMins) {
@@ -29,11 +43,12 @@ function isWithinSendWindow(startStr, endStr, now = new Date()) {
 }
 
 async function getTodaySentCount(campaignId = null) {
+  // Explicit +3 hours (Europe/Istanbul) so Turso (UTC) and local SQLite match identically
   if (campaignId != null) {
     const row = await dbGet(
       `SELECT COUNT(*) AS count FROM dispatch_logs
        WHERE campaign_id = ?
-         AND date(sent_at, 'localtime') = date('now', 'localtime')
+         AND date(sent_at, '+3 hours') = date('now', '+3 hours')
          AND status = 'sent'`,
       campaignId
     );
@@ -41,10 +56,25 @@ async function getTodaySentCount(campaignId = null) {
   }
   const row = await dbGet(
     `SELECT COUNT(*) AS count FROM dispatch_logs
-     WHERE date(sent_at, 'localtime') = date('now', 'localtime')
+     WHERE date(sent_at, '+3 hours') = date('now', '+3 hours')
        AND status = 'sent'`
   );
   return Number(row?.count || 0);
+}
+
+export function resetSchedulerFailureBreaker() {
+  consecutiveSmtpFailures = 0;
+  schedulerState.consecutiveFailures = 0;
+}
+
+function trackDispatchOutcome(res) {
+  if (res.status === 'sent') {
+    consecutiveSmtpFailures = 0;
+    schedulerState.consecutiveFailures = 0;
+  } else if (res.status === 'failed') {
+    consecutiveSmtpFailures += 1;
+    schedulerState.consecutiveFailures = consecutiveSmtpFailures;
+  }
 }
 
 export async function runSchedulerTick() {
@@ -58,6 +88,12 @@ export async function runSchedulerTick() {
     if (!settings.scheduler_enabled) {
       schedulerState.lastAction = 'Zamanlayıcı kullanıcı tarafından duraklatıldı';
       return { ok: true, action: 'paused' };
+    }
+
+    if (consecutiveSmtpFailures >= 3) {
+      schedulerState.lastAction =
+        'Üst üste 3 SMTP hatası alındı; alıcıları korumak için duraklatıldı. Ayarlar → SMTP bağlantısını kontrol et.';
+      return { ok: false, action: 'smtp_circuit_breaker' };
     }
 
     const globalToday = await getTodaySentCount();
@@ -85,6 +121,7 @@ export async function runSchedulerTick() {
       const campaign = await dbGet('SELECT * FROM campaigns WHERE id = ?', dueLead.campaign_id);
       if (campaign) {
         const res = await dispatchEmailToLead({ campaign, lead: dueLead });
+        trackDispatchOutcome(res);
         schedulerState.lastSentAt = now.toISOString();
         schedulerState.lastAction = `Tarih planlı gönderim: ${dueLead.company_name} (${res.status})`;
         return { ok: true, action: 'lead_scheduled_send', result: res };
@@ -135,10 +172,9 @@ export async function runSchedulerTick() {
               schedulerState.lastAction = `Takvim oturumu #${dueSlot.id}: bekleyen firma kalmadı`;
             } else {
               const res = await dispatchEmailToLead({ campaign, lead: nextLead });
+              trackDispatchOutcome(res);
               const newCount =
-                res.status === 'sent' || res.status === 'simulated'
-                  ? dueSlot.sent_count + 1
-                  : dueSlot.sent_count;
+                res.status === 'sent' ? dueSlot.sent_count + 1 : dueSlot.sent_count;
               const done = newCount >= dueSlot.batch_size;
               await dbRun(
                 `UPDATE scheduled_slots SET sent_count = ?, status = ? WHERE id = ?`,
@@ -218,6 +254,7 @@ export async function runSchedulerTick() {
 
       if (nextLead) {
         const res = await dispatchEmailToLead({ campaign, lead: nextLead });
+        trackDispatchOutcome(res);
         schedulerState.lastSentAt = now.toISOString();
         schedulerState.lastAction = `${campaign.name} → ${nextLead.company_name} (${res.status})`;
         return { ok: true, action: 'interval_send', result: res };
