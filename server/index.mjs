@@ -583,16 +583,19 @@ async function recordExternalPingLog(endpointPath) {
 
 // --- Public Health & Lightweight Keep-Alive Ping Endpoints ---
 app.get('/api/health', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   res.json({ ok: true, status: 'up', db: DB_DRIVER, time: new Date().toISOString() });
 });
 
-app.get('/api/ping', async (req, res) => {
+app.get('/api/ping', (req, res) => {
   const src = String(req.query.source || '').trim();
   if (src === 'external' && Date.now() - lastExternalPingLogMs >= 60_000) {
     lastExternalPingLogMs = Date.now();
-    await recordExternalPingLog('/api/ping');
+    // Log asynchronously so external cron services (cron-job.org) get an instant <1ms 200 OK
+    recordExternalPingLog('/api/ping').catch(() => {});
   }
-  res.json({ pong: true, time: new Date().toISOString() });
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(200).json({ pong: true, time: new Date().toISOString() });
 });
 
 // --- External Cron Tick Endpoint (locked behind CRON_SECRET) ---
@@ -607,7 +610,12 @@ app.all('/api/cron/tick', async (req, res) => {
   if (!safeEqualStrings(provided, expected)) {
     return res.status(401).json({ error: 'Geçersiz cron anahtarı.' });
   }
-  await recordExternalPingLog('/api/cron/tick');
+  recordExternalPingLog('/api/cron/tick').catch(() => {});
+  res.setHeader('Cache-Control', 'no-store');
+  if (String(req.query.async || '') === '1' || req.method === 'HEAD') {
+    runSchedulerTick().catch((err) => console.error('Async cron tick hatası:', err));
+    return res.status(200).json({ ok: true, action: 'queued', time: new Date().toISOString() });
+  }
   const result = await runSchedulerTick();
   res.json({ ok: true, action: result.action, time: new Date().toISOString() });
 });
