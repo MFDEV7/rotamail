@@ -32,6 +32,7 @@ import {
 import {
   SMTP_PRESETS,
   dispatchEmailToLead,
+  isMailTransportConfigured,
   sendTestEmail,
   verifySmtpConnection,
 } from './mailer.mjs';
@@ -1072,7 +1073,7 @@ app.get('/api/dashboard', async (_req, res) => {
       activeCampaigns,
       totalCampaigns,
     },
-    smtpConfigured: Boolean(settings.smtp_user && settings.smtp_pass_configured),
+    smtpConfigured: isMailTransportConfigured(settings),
     schedulerEnabled: Boolean(settings.scheduler_enabled),
     schedulerState,
     dbDriver: DB_DRIVER,
@@ -1984,9 +1985,11 @@ app.put('/api/settings', async (req, res) => {
   }
   const updated = await saveSettings(patch);
   if (
+    'smtp_provider' in patch ||
     'smtp_host' in patch ||
     'smtp_user' in patch ||
-    'smtp_pass' in patch
+    'smtp_pass' in patch ||
+    'from_email' in patch
   ) {
     resetSchedulerFailureBreaker();
   }

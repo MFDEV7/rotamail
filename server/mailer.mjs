@@ -3,31 +3,63 @@ import { dbGet, dbRun, getSettings, hasEverBeenSent, isEmailSuppressed } from '.
 import { COUNTRY_BY_CODE } from './globalCatalog.mjs';
 
 export const SMTP_PRESETS = {
+  brevo_api: {
+    label: 'Brevo HTTPS API (300/gün Ücretsiz · Render)',
+    host: 'https://api.brevo.com/v3/smtp/email',
+    port: 443,
+    secure: true,
+    transport: 'https_api',
+  },
+  resend_api: {
+    label: 'Resend HTTPS API (100/gün Ücretsiz · Render)',
+    host: 'https://api.resend.com/emails',
+    port: 443,
+    secure: true,
+    transport: 'https_api',
+  },
   gmail: {
-    label: 'Gmail / Google Workspace (Ücretsiz)',
+    label: 'Gmail / Google Workspace (SMTP)',
     host: 'smtp.gmail.com',
     port: 587,
     secure: false,
+    transport: 'smtp',
   },
   yandex: {
-    label: 'Yandex Mail (Ücretsiz)',
+    label: 'Yandex Mail (SMTP)',
     host: 'smtp.yandex.com',
     port: 465,
     secure: true,
+    transport: 'smtp',
   },
   outlook: {
-    label: 'Outlook / Hotmail / Office 365',
+    label: 'Outlook / Hotmail / Office 365 (SMTP)',
     host: 'smtp-mail.outlook.com',
     port: 587,
     secure: false,
+    transport: 'smtp',
   },
   custom: {
     label: 'Özel Kurumsal SMTP (cPanel / Plesk / Mail Sunucusu)',
     host: '',
     port: 587,
     secure: false,
+    transport: 'smtp',
   },
 };
+
+export function isHttpsApiProvider(provider) {
+  return provider === 'brevo_api' || provider === 'resend_api';
+}
+
+export function isMailTransportConfigured(settings) {
+  if (!settings) return false;
+  const hasSecret = Boolean(settings.smtp_pass || settings.smtp_pass_configured);
+  if (isHttpsApiProvider(settings.smtp_provider)) {
+    const sender = String(settings.from_email || settings.smtp_user || '').trim();
+    return Boolean(hasSecret && isSingleEmailAddress(sender));
+  }
+  return Boolean(settings.smtp_host && settings.smtp_user && hasSecret);
+}
 
 export function renderTemplate(template, vars) {
   const out = String(template || '');
@@ -125,12 +157,254 @@ function buildFromAddress(settings) {
   return cleanName ? { name: cleanName, address: fromEmail } : fromEmail;
 }
 
+function getApiBaseUrl(provider) {
+  if (process.env.ROTAMAIL_TEST_API_OVERRIDE === '1') {
+    if (provider === 'brevo_api' && process.env.BREVO_API_BASE) {
+      return process.env.BREVO_API_BASE.replace(/\/+$/, '');
+    }
+    if (provider === 'resend_api' && process.env.RESEND_API_BASE) {
+      return process.env.RESEND_API_BASE.replace(/\/+$/, '');
+    }
+  }
+  return provider === 'brevo_api' ? 'https://api.brevo.com/v3' : 'https://api.resend.com';
+}
+
+async function fetchJsonApi(url, { method = 'GET', headers = {}, body = null, timeoutMs = 20000 } = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method,
+      headers,
+      body: body != null ? JSON.stringify(body) : undefined,
+      signal: ctrl.signal,
+    });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    return { ok: res.ok, status: res.status, json, text };
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error('HTTPS e-posta API isteği zaman aşımına uğradı (20 sn).');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function getApiKeyFromSettings(settings) {
+  return String(settings.smtp_pass || '').trim();
+}
+
+function getSenderFromSettings(settings) {
+  const fromEmail = sanitizeHeaderValue(settings.from_email || settings.smtp_user);
+  const fromName = sanitizeHeaderValue(settings.from_name);
+  const replyTo = sanitizeHeaderValue(settings.reply_to || fromEmail);
+  return { fromEmail, fromName, replyTo };
+}
+
+async function verifyHttpsApiConnection(settings) {
+  const provider = settings.smtp_provider;
+  const apiKey = getApiKeyFromSettings(settings);
+  const { fromEmail } = getSenderFromSettings(settings);
+
+  if (!apiKey) {
+    throw new Error(
+      provider === 'brevo_api'
+        ? 'Brevo API anahtarı gerekli (xkeysib-... ile başlayan API anahtarını girin).'
+        : 'Resend API anahtarı gerekli (re_... ile başlayan API anahtarını girin).'
+    );
+  }
+  if (!isSingleEmailAddress(fromEmail)) {
+    throw new Error('Geçerli bir Gönderen E-posta Adresi girin (ör. info@sirketin.com).');
+  }
+
+  const base = getApiBaseUrl(provider);
+
+  if (provider === 'brevo_api') {
+    if (/^xsmtpsib-/i.test(apiKey)) {
+      throw new Error(
+        'Girdiğiniz anahtar SMTP şifresi (xsmtpsib-...). HTTPS API için Brevo → SMTP & API → API Keys sekmesinden "xkeysib-..." ile başlayan API anahtarını alın.'
+      );
+    }
+    if (!/^xkeysib-/i.test(apiKey) && process.env.ROTAMAIL_TEST_API_OVERRIDE !== '1') {
+      throw new Error(
+        'Brevo API anahtarı "xkeysib-" ile başlamalıdır (Brevo → SMTP & API → API Keys).'
+      );
+    }
+    const res = await fetchJsonApi(`${base}/account`, {
+      method: 'GET',
+      headers: {
+        'api-key': apiKey,
+        accept: 'application/json',
+      },
+    });
+    if (!res.ok) {
+      const apiMsg = res.json?.message || res.text.slice(0, 180) || `HTTP ${res.status}`;
+      if (res.status === 401) {
+        throw new Error(`Brevo API anahtarı geçersiz (${apiMsg}).`);
+      }
+      throw new Error(`Brevo API doğrulama hatası (HTTP ${res.status}): ${apiMsg}`);
+    }
+    const acctEmail = res.json?.email ? ` (${res.json.email})` : '';
+    return {
+      ok: true,
+      message: `Brevo HTTPS API (Port 443) bağlantısı doğrulandı${acctEmail}. Gönderen: ${fromEmail}`,
+    };
+  }
+
+  // resend_api
+  if (!/^re_/i.test(apiKey) && process.env.ROTAMAIL_TEST_API_OVERRIDE !== '1') {
+    throw new Error('Resend API anahtarı "re_" ile başlamalıdır (resend.com/api-keys).');
+  }
+  const res = await fetchJsonApi(`${base}/domains`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      Accept: 'application/json',
+    },
+  });
+  if (!res.ok) {
+    const apiMsg = String(res.json?.message || res.text.slice(0, 180) || `HTTP ${res.status}`);
+    // Resend "Sending access" scoped API keys legitimately return 401 on GET /domains
+    if (res.status === 401 && /restricted to only send/i.test(apiMsg)) {
+      return {
+        ok: true,
+        message: `Resend gönderim yetkili HTTPS API (Port 443) anahtarı doğrulandı. Gönderen: ${fromEmail}`,
+      };
+    }
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(`Resend API anahtarı geçersiz (${apiMsg}).`);
+    }
+    throw new Error(`Resend API doğrulama hatası (HTTP ${res.status}): ${apiMsg}`);
+  }
+  return {
+    ok: true,
+    message: `Resend HTTPS API (Port 443) bağlantısı doğrulandı. Gönderen: ${fromEmail}`,
+  };
+}
+
+async function deliverViaHttpsApi(settings, { to, toName = '', subject, plain, html, headers = {} }) {
+  const provider = settings.smtp_provider;
+  const apiKey = getApiKeyFromSettings(settings);
+  const { fromEmail, fromName, replyTo } = getSenderFromSettings(settings);
+
+  if (!apiKey || !isSingleEmailAddress(fromEmail)) {
+    throw new Error(
+      'Gönderim için önce Ayarlar sekmesinden geçerli API anahtarı ve Gönderen Adres girip kaydedin.'
+    );
+  }
+
+  const base = getApiBaseUrl(provider);
+
+  if (provider === 'brevo_api') {
+    const sender = fromName ? { name: fromName, email: fromEmail } : { email: fromEmail };
+    const cleanToName = sanitizeHeaderValue(toName);
+    const toObj = cleanToName ? { email: to, name: cleanToName } : { email: to };
+    const payload = {
+      sender,
+      to: [toObj],
+      subject,
+      htmlContent: html,
+      textContent: plain,
+    };
+    if (isSingleEmailAddress(replyTo)) {
+      payload.replyTo = fromName ? { name: fromName, email: replyTo } : { email: replyTo };
+    }
+    if (headers && Object.keys(headers).length > 0) {
+      payload.headers = headers;
+    }
+
+    const res = await fetchJsonApi(`${base}/smtp/email`, {
+      method: 'POST',
+      headers: {
+        'api-key': apiKey,
+        'content-type': 'application/json',
+        accept: 'application/json',
+      },
+      body: payload,
+    });
+    if (!res.ok) {
+      const apiMsg = res.json?.message || res.text.slice(0, 220) || `HTTP ${res.status}`;
+      throw new Error(`Brevo API gönderim hatası (HTTP ${res.status}): ${apiMsg}`);
+    }
+    return { messageId: String(res.json?.messageId || '') };
+  }
+
+  // resend_api
+  const safeFromName = fromName.replace(/["<>]/g, '').trim();
+  const fromFormatted = safeFromName ? `${safeFromName} <${fromEmail}>` : fromEmail;
+  const payload = {
+    from: fromFormatted,
+    to: [to],
+    subject,
+    html,
+    text: plain,
+  };
+  if (isSingleEmailAddress(replyTo)) {
+    payload.reply_to = replyTo;
+  }
+  if (headers && Object.keys(headers).length > 0) {
+    payload.headers = headers;
+  }
+
+  const res = await fetchJsonApi(`${base}/emails`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: payload,
+  });
+  if (!res.ok) {
+    const apiMsg = res.json?.message || res.text.slice(0, 220) || `HTTP ${res.status}`;
+    throw new Error(`Resend API gönderim hatası (HTTP ${res.status}): ${apiMsg}`);
+  }
+  return { messageId: String(res.json?.id || '') };
+}
+
+async function deliverEmailMessage(settings, { to, toName = '', subject, plain, html, headers = {} }) {
+  if (isHttpsApiProvider(settings.smtp_provider)) {
+    return deliverViaHttpsApi(settings, { to, toName, subject, plain, html, headers });
+  }
+
+  if (!settings.smtp_host || !settings.smtp_user || !settings.smtp_pass) {
+    throw new Error('Gönderim için önce Ayarlar → E-posta Hesabı sekmesinden bilgilerinizi girip kaydedin.');
+  }
+
+  const transporter = createTransporter(settings);
+  const { fromEmail, replyTo } = getSenderFromSettings(settings);
+  try {
+    const info = await transporter.sendMail({
+      from: buildFromAddress(settings),
+      to,
+      replyTo: isSingleEmailAddress(replyTo) ? replyTo : fromEmail,
+      subject,
+      text: plain,
+      html,
+      headers,
+    });
+    return { messageId: info.messageId || '' };
+  } finally {
+    transporter.close();
+  }
+}
+
 export async function verifySmtpConnection(override = null) {
   const cleaned = { ...(override || {}) };
   if (!cleaned.smtp_pass) {
     delete cleaned.smtp_pass;
   }
   const settings = { ...(await getSettings()), ...cleaned };
+  if (isHttpsApiProvider(settings.smtp_provider)) {
+    return verifyHttpsApiConnection(settings);
+  }
   if (!settings.smtp_host || !settings.smtp_user || !settings.smtp_pass) {
     throw new Error('SMTP sunucusu, kullanıcı adı ve şifre (veya Uygulama Şifresi) gerekli.');
   }
@@ -150,9 +424,9 @@ export async function sendTestEmail({ toEmail, campaignId = null }) {
     throw new Error('Geçerli tek bir test e-posta adresi girin.');
   }
 
-  let subject = 'RotaMail SMTP Test E-postası';
+  let subject = 'RotaMail Test E-postası';
   let body =
-    'Bu e-posta, RotaMail otomasyon panelinizin SMTP gönderim ayarlarını doğrulamak için gönderildi.\n\nBağlantınız sorunsuz çalışıyor.';
+    'Bu e-posta, RotaMail otomasyon panelinizin gönderim ayarlarını doğrulamak için gönderildi.\n\nBağlantınız sorunsuz çalışıyor.';
 
   if (campaignId) {
     const camp = await dbGet('SELECT * FROM campaigns WHERE id = ?', campaignId);
@@ -162,7 +436,7 @@ export async function sendTestEmail({ toEmail, campaignId = null }) {
         city: (camp.cities || 'İstanbul').split(',')[0]?.trim() || 'İstanbul',
         country: (camp.countries || 'TR').split(',')[0]?.trim() || 'TR',
         sector: camp.sector,
-        sender_name: camp.company_name || settings.from_name || settings.smtp_user,
+        sender_name: camp.company_name || settings.from_name || settings.from_email || settings.smtp_user,
         website: '',
       };
       subject = sanitizeHeaderValue(renderTemplate(camp.subject, vars));
@@ -171,33 +445,18 @@ export async function sendTestEmail({ toEmail, campaignId = null }) {
   }
 
   const { plain, html } = buildEmailBodies(body, settings);
+  const info = await deliverEmailMessage(settings, {
+    to: cleanTo,
+    subject,
+    plain,
+    html,
+  });
 
-  if (!settings.smtp_host || !settings.smtp_user || !settings.smtp_pass) {
-    throw new Error('Gerçek test maili göndermek için önce SMTP bilgilerinizi girip kaydedin.');
-  }
-
-  const transporter = createTransporter(settings);
-  const fromEmail = sanitizeHeaderValue(settings.from_email || settings.smtp_user);
-  const replyTo = sanitizeHeaderValue(settings.reply_to || fromEmail);
-
-  try {
-    const info = await transporter.sendMail({
-      from: buildFromAddress(settings),
-      to: cleanTo,
-      replyTo,
-      subject,
-      text: plain,
-      html,
-    });
-
-    return {
-      ok: true,
-      messageId: info.messageId,
-      message: `Test e-postası ${cleanTo} adresine başarıyla gönderildi.`,
-    };
-  } finally {
-    transporter.close();
-  }
+  return {
+    ok: true,
+    messageId: info.messageId,
+    message: `Test e-postası ${cleanTo} adresine başarıyla gönderildi.`,
+  };
 }
 
 export async function dispatchEmailToLead({ campaign, lead }) {
@@ -273,7 +532,7 @@ export async function dispatchEmailToLead({ campaign, lead }) {
       city: lead.city || (campaign.cities || '').split(',')[0]?.trim() || '',
       country: lead.country || 'TR',
       sector: lead.sector || campaign.sector,
-      sender_name: campaign.company_name || settings.from_name || settings.smtp_user,
+      sender_name: campaign.company_name || settings.from_name || settings.from_email || settings.smtp_user,
       website: lead.website || '',
     };
 
@@ -281,24 +540,14 @@ export async function dispatchEmailToLead({ campaign, lead }) {
     const renderedBody = renderTemplate(campaign.body_text, vars);
     const { plain, html } = buildEmailBodies(renderedBody, settings);
 
-    let transporter = null;
     let smtpDelivered = false;
     let sentMessageId = '';
     try {
-      if (!settings.smtp_host || !settings.smtp_user || !settings.smtp_pass) {
-        throw new Error('Gönderim için önce Ayarlar → SMTP sekmesinden e-posta hesabını bağla.');
-      }
-
-      transporter = createTransporter(settings);
-      const fromEmail = sanitizeHeaderValue(settings.from_email || settings.smtp_user);
-      const replyTo = sanitizeHeaderValue(settings.reply_to || fromEmail);
-
-      const info = await transporter.sendMail({
-        from: buildFromAddress(settings),
+      const info = await deliverEmailMessage(settings, {
         to: recipientEmail,
-        replyTo,
+        toName: lead.company_name,
         subject: renderedSubject,
-        text: plain,
+        plain,
         html,
         headers: {
           'X-Auto-Response-Suppress': 'OOF, AutoReply',
@@ -329,8 +578,6 @@ export async function dispatchEmailToLead({ campaign, lead }) {
         now
       ).catch(() => {});
       return { status: 'failed', mode: 'live', error: errMsg };
-    } finally {
-      transporter?.close();
     }
 
     // Once SMTP succeeded, NEVER downgrade the lead back to 'failed' or 'pending' on transient DB errors!

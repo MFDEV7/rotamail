@@ -67,7 +67,10 @@ export function SettingsPage({
   const [section, setSection] = useState<SettingsSection>('smtp');
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [presets, setPresets] = useState<
-    Record<string, { label: string; host: string; port: number; secure: boolean }>
+    Record<
+      string,
+      { label: string; host: string; port: number; secure: boolean; transport?: 'https_api' | 'smtp' }
+    >
   >({});
   const [suppression, setSuppression] = useState<
     Array<{ email: string; reason: string; created_at: string }>
@@ -110,8 +113,8 @@ export function SettingsPage({
     setSecurityLogs(Array.isArray(sec) ? sec : []);
     setKeepAlive(ka);
     if (ka?.config) setPingForm(ka.config);
-    if (!testRecipient && (res.settings?.smtp_user || user?.email)) {
-      setTestRecipient(res.settings.smtp_user || user?.email || '');
+    if (!testRecipient && (res.settings?.from_email || res.settings?.smtp_user || user?.email)) {
+      setTestRecipient(res.settings.from_email || res.settings.smtp_user || user?.email || '');
     }
   };
 
@@ -121,16 +124,26 @@ export function SettingsPage({
     });
   }, []);
 
+  const isHttpsApiProvider = (provider?: string) =>
+    provider === 'brevo_api' || provider === 'resend_api';
+
   const handlePresetChange = (provider: string) => {
     if (!settings) return;
     const p = presets[provider];
     if (!p) return;
+    const nextIsApi = isHttpsApiProvider(provider);
+    const inferredFrom =
+      nextIsApi && !settings.from_email && settings.smtp_user.includes('@')
+        ? settings.smtp_user
+        : settings.from_email;
     setSettings({
       ...settings,
       smtp_provider: provider,
-      smtp_host: p.host || settings.smtp_host,
+      smtp_host: p.host || (nextIsApi ? '' : settings.smtp_host),
       smtp_port: p.port,
       smtp_secure: p.secure,
+      from_email: inferredFrom,
+      smtp_pass: '',
     });
   };
 
@@ -157,7 +170,11 @@ export function SettingsPage({
     try {
       const res = await api.saveSettings(buildSmtpPayload(settings));
       setSettings(res.settings);
-      onToast('SMTP ayarları AES-256-GCM ile şifrelenerek kaydedildi.');
+      onToast(
+        isHttpsApiProvider(res.settings.smtp_provider)
+          ? 'HTTPS E-posta API ayarları AES-256-GCM ile şifrelenerek kaydedildi.'
+          : 'SMTP ayarları AES-256-GCM ile şifrelenerek kaydedildi.'
+      );
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Kaydedilemedi', 'err');
@@ -363,133 +380,239 @@ export function SettingsPage({
         </div>
       </div>
 
-      {/* SECTION 1: SMTP */}
-      {section === 'smtp' && (
+      {/* SECTION 1: E-POSTA GÖNDERİMİ (HTTPS API & SMTP) */}
+      {section === 'smtp' && (() => {
+        const isApiMode = isHttpsApiProvider(settings.smtp_provider);
+        const isBrevo = settings.smtp_provider === 'brevo_api';
+        return (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
             <form onSubmit={handleSave} className="xl:col-span-7 ledger-card p-5 sm:p-6 space-y-5">
-              <div className="flex items-center justify-between border-b border-border pb-3">
+              <div className="flex items-center justify-between border-b border-border pb-3 gap-2">
                 <div>
-                  <h2 className="text-lg font-bold">SMTP E-posta Hesabı</h2>
+                  <h2 className="text-lg font-bold">
+                    {isApiMode ? 'HTTPS E-posta API Hesabı (Port 443)' : 'SMTP E-posta Hesabı'}
+                  </h2>
                   <p className="text-[13px] text-muted mt-0.5">
-                    Şifren veritabanında AES-256-GCM ile şifrelenir ve tarayıcıya geri gönderilmez.
+                    {isApiMode
+                      ? 'API anahtarın AES-256-GCM ile şifrelenir; Render ücretsiz planda sıfır timeout ile çalışır.'
+                      : 'Şifren veritabanında AES-256-GCM ile şifrelenir ve tarayıcıya geri gönderilmez.'}
                   </p>
                 </div>
                 {settings.smtp_pass_configured && (
                   <span className="font-mono text-[10.5px] px-2 py-0.5 rounded-full bg-success-soft text-success shrink-0">
-                    ŞİFRE KAYITLI
+                    {isApiMode ? 'ANAHTAR KAYITLI' : 'ŞİFRE KAYITLI'}
                   </span>
                 )}
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                {Object.entries(presets).map(([key]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => handlePresetChange(key)}
-                    className={`px-3 py-2 rounded-[7px] border text-[12.5px] font-medium text-left transition-colors ${
-                      settings.smtp_provider === key
-                        ? 'border-accent bg-accent-soft text-accent font-semibold'
-                        : 'border-border bg-surface hover:bg-surface-subtle text-ink'
-                    }`}
-                  >
-                    {key === 'gmail'
-                      ? 'Gmail (Ücretsiz)'
-                      : key === 'yandex'
-                      ? 'Yandex Mail'
-                      : key === 'outlook'
-                      ? 'Outlook / 365'
-                      : 'Özel SMTP'}
-                  </button>
-                ))}
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                {Object.entries(presets).map(([key]) => {
+                  const isRenderApi = key === 'brevo_api' || key === 'resend_api';
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => handlePresetChange(key)}
+                      className={`px-3 py-2 rounded-[7px] border text-[12.5px] font-medium text-left transition-colors ${
+                        settings.smtp_provider === key
+                          ? 'border-accent bg-accent-soft text-accent font-semibold'
+                          : 'border-border bg-surface hover:bg-surface-subtle text-ink'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span>
+                          {key === 'brevo_api'
+                            ? 'Brevo API'
+                            : key === 'resend_api'
+                            ? 'Resend API'
+                            : key === 'gmail'
+                            ? 'Gmail SMTP'
+                            : key === 'yandex'
+                            ? 'Yandex SMTP'
+                            : key === 'outlook'
+                            ? 'Outlook / 365'
+                            : 'Özel SMTP'}
+                        </span>
+                        {isRenderApi && (
+                          <span className="font-mono text-[9.5px] px-1.5 py-0.5 rounded bg-success-soft text-success shrink-0">
+                            443
+                          </span>
+                        )}
+                      </div>
+                      {key === 'brevo_api' && (
+                        <div className="text-[11px] text-muted font-normal mt-0.5">
+                          300/gün ücretsiz · Render
+                        </div>
+                      )}
+                      {key === 'resend_api' && (
+                        <div className="text-[11px] text-muted font-normal mt-0.5">
+                          100/gün ücretsiz · Render
+                        </div>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
 
-              {settings.smtp_provider === 'gmail' && (
-                <div className="rounded-[8px] border border-border bg-surface-subtle overflow-hidden">
-                  <button
-                    type="button"
-                    onClick={() => setShowGmailGuide(!showGmailGuide)}
-                    className="w-full px-4 py-2.5 flex items-center justify-between text-[13px] font-semibold"
-                  >
-                    <span>Gmail Ücretsiz Uygulama Şifresi Nasıl Alınır?</span>
-                    {showGmailGuide ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
-                  </button>
-                  {showGmailGuide && (
-                    <ol className="px-4 pb-3.5 text-[12.5px] text-muted space-y-1.5 list-decimal list-inside border-t border-border pt-2.5">
-                      <li>
-                        Google hesabında <strong className="text-ink">2 Adımlı Doğrulama</strong>
-                        &apos;yı aç (myaccount.google.com/security).
-                      </li>
-                      <li>
-                        Arama çubuğuna <strong className="text-ink">Uygulama Şifreleri</strong> yaz
-                        ve &quot;RotaMail&quot; adıyla yeni şifre üret.
-                      </li>
-                      <li>
-                        Üretilen 16 haneli kodu aşağıdaki şifre alanına yapıştır (günlük güvenli
-                        ücretsiz sınır: 40–80 mail).
-                      </li>
-                    </ol>
-                  )}
-                </div>
-              )}
+              {isApiMode ? (
+                <>
+                  <div className="rounded-[8px] border border-border bg-surface-subtle p-3.5 text-[12.5px] text-muted space-y-1.5">
+                    <div className="font-semibold text-ink">
+                      {isBrevo
+                        ? 'Brevo Ücretsiz API Kurulumu (Kredi Kartsız · 300 Mail/Gün)'
+                        : 'Resend Ücretsiz API Kurulumu (Kredi Kartsız · 100 Mail/Gün)'}
+                    </div>
+                    {isBrevo ? (
+                      <ol className="list-decimal list-inside space-y-1">
+                        <li>
+                          <strong className="text-ink">app.brevo.com</strong> adresinde ücretsiz hesap
+                          aç ve <strong className="text-ink">Senders &amp; IP → Senders</strong>{' '}
+                          bölümünden kurumsal adresini (ör. <code className="font-mono">info@sirketin.com</code>) doğrulama linkiyle onayla.
+                        </li>
+                        <li>
+                          Sağ üst menüden <strong className="text-ink">SMTP &amp; API → API Keys</strong>{' '}
+                          sekmesine girip <strong className="text-ink">Generate a new API key</strong> de.
+                        </li>
+                        <li>
+                          <code className="font-mono text-ink">xkeysib-...</code> ile başlayan anahtarı
+                          aşağıya yapıştırıp <strong className="text-ink">Bağlantıyı Doğrula</strong>&apos;ya bas.
+                        </li>
+                      </ol>
+                    ) : (
+                      <ol className="list-decimal list-inside space-y-1">
+                        <li>
+                          <strong className="text-ink">resend.com</strong> hesabında{' '}
+                          <strong className="text-ink">Domains</strong> kısmından alan adını doğrula.
+                        </li>
+                        <li>
+                          <strong className="text-ink">API Keys → Create API Key</strong> ile{' '}
+                          <code className="font-mono text-ink">re_...</code> anahtarını oluştur.
+                        </li>
+                        <li>
+                          Anahtarı ve doğruladığın gönderen e-posta adresini aşağıya girip{' '}
+                          <strong className="text-ink">Bağlantıyı Doğrula</strong>&apos;ya bas.
+                        </li>
+                      </ol>
+                    )}
+                  </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5">
-                <div className="sm:col-span-6">
-                  <label className="block kicker mb-1">SMTP Sunucusu</label>
-                  <input
-                    value={settings.smtp_host}
-                    onChange={(e) => setSettings({ ...settings, smtp_host: e.target.value })}
-                    placeholder="smtp.gmail.com"
-                    className="field-input font-mono text-[13px]"
-                  />
-                </div>
-                <div className="sm:col-span-3">
-                  <label className="block kicker mb-1">Port</label>
-                  <input
-                    type="number"
-                    value={settings.smtp_port}
-                    onChange={(e) => setSettings({ ...settings, smtp_port: Number(e.target.value) })}
-                    className="field-input font-mono tabular-nums"
-                  />
-                </div>
-                <div className="sm:col-span-3 flex items-end">
-                  <label className="flex items-center gap-2 h-[38px] text-[13px] cursor-pointer">
+                  <div>
+                    <label className="block kicker mb-1">
+                      {isBrevo ? 'Brevo API Anahtarı (xkeysib-...)' : 'Resend API Anahtarı (re_...)'}
+                    </label>
                     <input
-                      type="checkbox"
-                      checked={settings.smtp_secure}
-                      onChange={(e) => setSettings({ ...settings, smtp_secure: e.target.checked })}
-                      className="accent-[var(--accent)]"
+                      type="password"
+                      value={settings.smtp_pass}
+                      onChange={(e) => setSettings({ ...settings, smtp_pass: e.target.value })}
+                      placeholder={
+                        settings.smtp_pass_configured
+                          ? '•••••••• (değiştirmek için yeni API anahtarını yapıştır)'
+                          : isBrevo
+                          ? 'xkeysib-xxxxxxxxxxxxxxxx...'
+                          : 're_xxxxxxxxxxxxxxxx...'
+                      }
+                      className="field-input font-mono text-[13px]"
                     />
-                    SSL (465)
-                  </label>
-                </div>
-              </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="rounded-[8px] border border-warning/35 bg-warning-soft px-3.5 py-2.5 text-[12.5px] text-ink">
+                    <strong className="text-warning">Render Ücretsiz Plan Notu:</strong> Render Free
+                    dış SMTP portlarını (<code className="font-mono">465/587</code>) engeller. Render
+                    üzerinden kesintisiz gönderim için yukarıdan{' '}
+                    <strong>Brevo API</strong> veya <strong>Resend API</strong> (Port 443) seçin;
+                    klasik SMTP yerel PC veya VPS kurulumlarında çalışır.
+                  </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <div>
-                  <label className="block kicker mb-1">E-posta / Kullanıcı Adı</label>
-                  <input
-                    value={settings.smtp_user}
-                    onChange={(e) => setSettings({ ...settings, smtp_user: e.target.value })}
-                    placeholder="operasyon@sirketin.com"
-                    className="field-input font-mono text-[13px]"
-                  />
-                </div>
-                <div>
-                  <label className="block kicker mb-1">Uygulama Şifresi / SMTP Şifresi</label>
-                  <input
-                    type="password"
-                    value={settings.smtp_pass}
-                    onChange={(e) => setSettings({ ...settings, smtp_pass: e.target.value })}
-                    placeholder={
-                      settings.smtp_pass_configured
-                        ? '•••••••• (değiştirmek için yaz)'
-                        : 'xxxx xxxx xxxx xxxx'
-                    }
-                    className="field-input font-mono text-[13px]"
-                  />
-                </div>
-              </div>
+                  {settings.smtp_provider === 'gmail' && (
+                    <div className="rounded-[8px] border border-border bg-surface-subtle overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => setShowGmailGuide(!showGmailGuide)}
+                        className="w-full px-4 py-2.5 flex items-center justify-between text-[13px] font-semibold"
+                      >
+                        <span>Gmail Ücretsiz Uygulama Şifresi Nasıl Alınır?</span>
+                        {showGmailGuide ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                      </button>
+                      {showGmailGuide && (
+                        <ol className="px-4 pb-3.5 text-[12.5px] text-muted space-y-1.5 list-decimal list-inside border-t border-border pt-2.5">
+                          <li>
+                            Google hesabında <strong className="text-ink">2 Adımlı Doğrulama</strong>
+                            &apos;yı aç (myaccount.google.com/security).
+                          </li>
+                          <li>
+                            Arama çubuğuna <strong className="text-ink">Uygulama Şifreleri</strong> yaz
+                            ve &quot;RotaMail&quot; adıyla yeni şifre üret.
+                          </li>
+                          <li>
+                            Üretilen 16 haneli kodu aşağıdaki şifre alanına yapıştır (günlük güvenli
+                            ücretsiz sınır: 40–80 mail).
+                          </li>
+                        </ol>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5">
+                    <div className="sm:col-span-6">
+                      <label className="block kicker mb-1">SMTP Sunucusu</label>
+                      <input
+                        value={settings.smtp_host}
+                        onChange={(e) => setSettings({ ...settings, smtp_host: e.target.value })}
+                        placeholder="smtp.gmail.com"
+                        className="field-input font-mono text-[13px]"
+                      />
+                    </div>
+                    <div className="sm:col-span-3">
+                      <label className="block kicker mb-1">Port</label>
+                      <input
+                        type="number"
+                        value={settings.smtp_port}
+                        onChange={(e) => setSettings({ ...settings, smtp_port: Number(e.target.value) })}
+                        className="field-input font-mono tabular-nums"
+                      />
+                    </div>
+                    <div className="sm:col-span-3 flex items-end">
+                      <label className="flex items-center gap-2 h-[38px] text-[13px] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={settings.smtp_secure}
+                          onChange={(e) => setSettings({ ...settings, smtp_secure: e.target.checked })}
+                          className="accent-[var(--accent)]"
+                        />
+                        SSL (465)
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    <div>
+                      <label className="block kicker mb-1">E-posta / Kullanıcı Adı</label>
+                      <input
+                        value={settings.smtp_user}
+                        onChange={(e) => setSettings({ ...settings, smtp_user: e.target.value })}
+                        placeholder="operasyon@sirketin.com"
+                        className="field-input font-mono text-[13px]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block kicker mb-1">Uygulama Şifresi / SMTP Şifresi</label>
+                      <input
+                        type="password"
+                        value={settings.smtp_pass}
+                        onChange={(e) => setSettings({ ...settings, smtp_pass: e.target.value })}
+                        placeholder={
+                          settings.smtp_pass_configured
+                            ? '•••••••• (değiştirmek için yaz)'
+                            : 'xxxx xxxx xxxx xxxx'
+                        }
+                        className="field-input font-mono text-[13px]"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 pt-2 border-t border-border">
                 <div>
@@ -497,15 +620,20 @@ export function SettingsPage({
                   <input
                     value={settings.from_name}
                     onChange={(e) => setSettings({ ...settings, from_name: e.target.value })}
+                    placeholder="Örn: Mavna Logistics"
                     className="field-input"
                   />
                 </div>
                 <div>
-                  <label className="block kicker mb-1">Gönderen Adres</label>
+                  <label className="block kicker mb-1">
+                    {isApiMode ? 'Gönderen Adres *' : 'Gönderen Adres'}
+                  </label>
                   <input
+                    type="email"
+                    required={isApiMode}
                     value={settings.from_email}
                     onChange={(e) => setSettings({ ...settings, from_email: e.target.value })}
-                    placeholder="Boşsa SMTP adresi"
+                    placeholder={isApiMode ? 'info@sirketin.com' : 'Boşsa SMTP adresi'}
                     className="field-input font-mono text-[13px]"
                   />
                 </div>
@@ -619,7 +747,8 @@ export function SettingsPage({
               </div>
             </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* SECTION 2: RENDER + TURSO + CONFIGURABLE KEEP-ALIVE PING */}
       {section === 'server' && keepAlive && (

@@ -571,7 +571,10 @@ export const api = {
   getSettings: () =>
     request<{
       settings: AppSettings;
-      presets: Record<string, { label: string; host: string; port: number; secure: boolean }>;
+      presets: Record<
+        string,
+        { label: string; host: string; port: number; secure: boolean; transport?: 'https_api' | 'smtp' }
+      >;
     }>('/api/settings'),
   saveSettings: (body: Partial<AppSettings>) =>
     request<{ settings: AppSettings }>('/api/settings', {
